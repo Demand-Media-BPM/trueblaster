@@ -1,6 +1,7 @@
+import useCampaignPage from "../utilities/useCampaignPage";
 import { subscribeCampaignAnalytics } from "../utilities/campaignLive";
 import PageHeader from "../component/PageHeader";
-import { Search, Plus, Mail, Megaphone, MoreVertical, Download } from "lucide-react";
+import { Search, Plus, Mail, Megaphone, MoreVertical, Download, ChevronLeft, ChevronRight, ChevronDown } from "lucide-react";
 import CampaignAnalytics from "../component/CampaignAnalytics";
 import { API_URL, getErrorMessage, formatDate, statusLabel } from "../utilities/api";
 import { downloadCampaignCsv, downloadBulkCampaignReports } from "../utilities/downloads";
@@ -8,6 +9,8 @@ import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   Box,
   Checkbox,
+  CircularProgress,
+  Pagination,
   Button,
   Dialog,
   DialogTitle,
@@ -39,16 +42,23 @@ import { LocalizationProvider } from "@mui/x-date-pickers/LocalizationProvider";
 import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
 
 // Poll one campaign without overlapping requests or updating an unmounted component.
-function CampaignProgress({ emailId, campaignStatus, visible }) {
+function CampaignProgress({ emailId, campaignStatus, visible, initialProgress }) {
   const [progress, setProgress] = React.useState(0);
   const [status, setStatus] = React.useState("Waiting...");
 
+  React.useEffect(() => {
+    if (initialProgress) {
+      setProgress(initialProgress.total ? Math.round(initialProgress.processed / initialProgress.total * 100) : 0);
+      setStatus(statusLabel(initialProgress.status) + ": " + initialProgress.sent + "/" + initialProgress.total + " accepted");
+    }
+  }, [initialProgress]);
+  const hasInitialProgress = !!initialProgress;
   React.useEffect(() => {
     let disposed = false;
     let busy = false;
     let finished = false;
     const terminal = value => ["completed", "failed", "needs_review"].includes(value);
-    if (!visible) return;
+    if (!visible || (terminal(campaignStatus) && hasInitialProgress)) return;
     const poll = async () => {
       if (busy || finished || document.visibilityState === "hidden") return;
       busy = true;
@@ -75,7 +85,7 @@ function CampaignProgress({ emailId, campaignStatus, visible }) {
       disposed = true;
       clearInterval(interval);
     };
-  }, [emailId, campaignStatus, visible]);
+  }, [emailId, campaignStatus, visible, hasInitialProgress]);
 
   return (
     <Box sx={{ width: "100%", mt: 1 }}>
@@ -94,7 +104,6 @@ export default function Campaigns() {
     document.addEventListener("visibilitychange", updateVisibility);
     return () => document.removeEventListener("visibilitychange", updateVisibility);
   }, []);
-  const [campaigns, setCampaigns] = useState([]);
   const [selectedCampaigns, setSelectedCampaigns] = useState([]);
   const [bulkBusy, setBulkBusy] = useState(false), [bulkError, setBulkError] = useState(""), [bulkNotice, setBulkNotice] = useState("");
   const bulkController = useRef(null), bulkMounted = useRef(true);
@@ -103,7 +112,7 @@ export default function Campaigns() {
   const [error, setError] = useState("");
   const [mailReady, setMailReady] = useState(null);
   const [mailConfigurationMessage, setMailConfigurationMessage] = useState("");
-  const pollBusy = useRef(false), listRevision = useRef(0), actionGuard = useRef(false);
+  const actionGuard = useRef(false);
   const [actionMenu, setActionMenu] = useState(null), [deleteTarget, setDeleteTarget] = useState(null);
   const [actionBusy, setActionBusy] = useState(false), [actionError, setActionError] = useState("");
   const [duplicateMode, setDuplicateMode] = useState(false), [draftWarning, setDraftWarning] = useState("");
@@ -129,33 +138,15 @@ export default function Campaigns() {
 
   const BASE_URL = API_URL;
 
-  // Load campaign summaries while keeping background refresh requests from overlapping.
-  const fetchCampaigns = useCallback(async () => {
-    if (pollBusy.current) return;
-    pollBusy.current = true;
-    const revision = listRevision.current;
-    try {
-      const res = await axios.get(`${BASE_URL}/api/campaign/campaign-ids`, {
-        headers: { "ngrok-skip-browser-warning": "true" },
-      });
-      const data = await Promise.all(
-        res.data.map(async (id) => {
-          const res2 = await axios.get(`${BASE_URL}/api/campaign/campaign-analytics`, {
-            params: { emailId: id },
-            headers: { "ngrok-skip-browser-warning": "true" },
-          });
-          return res2.data;
-        })
-      );
-      if (revision !== listRevision.current) return;
-      setCampaigns(data);
-      setError("");
-    } catch (err) {
-      if (revision === listRevision.current) setError(getErrorMessage(err));
-    } finally {
-      pollBusy.current = false;
-    }
-  }, [BASE_URL]);
+  const { campaigns, total, page, pageSize, setPage, changeSize, loading: listLoading, loadingMore,
+    listError, hasMore, loadMore, retry, refresh: fetchCampaigns } = useCampaignPage({ search: campaignSearch, visible: pageVisible, active: !analyticsOpen });
+  const loadSentinel = useRef(null);
+  useEffect(() => {
+    if (!hasMore || listError || loadingMore || !pageVisible || analyticsOpen || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) loadMore(); });
+    if (loadSentinel.current) observer.observe(loadSentinel.current);
+    return () => observer.disconnect();
+  }, [hasMore, listError, loadingMore, loadMore, pageVisible, analyticsOpen]);
 
   const fetchLists = useCallback(async () => {
     try {
@@ -251,15 +242,6 @@ export default function Campaigns() {
 
   useEffect(() => { fetchLists(); }, [fetchLists]);
 
-  // Resume immediately when returning to the list or bringing this tab into view.
-  useEffect(() => {
-    if (!pageVisible || analyticsOpen) return;
-    const refresh = () => { if (document.visibilityState !== "hidden") fetchCampaigns(); };
-    refresh();
-    const interval = setInterval(refresh, 5000);
-    return () => clearInterval(interval);
-  }, [fetchCampaigns, pageVisible, analyticsOpen]);
-
   useEffect(() => {
     if (!analyticsOpen || !selectedEmailId || !pageVisible) return;
     let disposed = false, busy = false, live = false, revision = 0;
@@ -325,16 +307,15 @@ export default function Campaigns() {
     actionGuard.current = true; setActionBusy(true); setActionError("");
     try {
       await axios.delete(BASE_URL + "/api/campaign/campaign", { data: { emailId: deleteTarget.emailId } });
-      listRevision.current++;
-      setCampaigns(previous => previous.filter(campaign => campaign.emailId !== deleteTarget.emailId));
+      fetchCampaigns();
       setSelectedCampaigns(previous => previous.filter(name => name !== deleteTarget.emailId));
       setDeleteTarget(null); setStatusText("Campaign permanently deleted.");
     } catch (err) { setActionError(getErrorMessage(err)); }
     finally { actionGuard.current = false; setActionBusy(false); }
   };
 
-  const orderedCampaigns = [...campaigns].reverse();
-  const visibleCampaigns = orderedCampaigns.filter(campaign => campaign.emailId.toLowerCase().includes(campaignSearch.toLowerCase()));
+  const orderedCampaigns = campaigns;
+  const visibleCampaigns = campaigns;
   const allMatchingSelected = visibleCampaigns.length > 0 && visibleCampaigns.every(campaign => selectedCampaigns.includes(campaign.emailId));
   const someMatchingSelected = visibleCampaigns.some(campaign => selectedCampaigns.includes(campaign.emailId));
   const exportSelected = async () => {
@@ -497,13 +478,14 @@ export default function Campaigns() {
         </DialogActions>
       </Dialog>
 
-      <div className="toolbar"><label className="search-control"><Search size={17} /><input aria-label="Search campaigns" placeholder="Search campaigns..." value={campaignSearch} onChange={event => setCampaignSearch(event.target.value)} /></label><span className="toolbar-meta">{campaigns.length} {campaigns.length === 1 ? "campaign" : "campaigns"} · {selectedCampaigns.length} selected</span>{selectedCampaigns.length > 0 && <Button disabled={bulkBusy} onClick={() => { setSelectedCampaigns([]); setBulkError(""); }}>Clear selection</Button>}</div>
-      {campaigns.length === 0 ? <div className="empty-state"><Megaphone size={34} /><h3>Your next connection starts here</h3><p>Create your first campaign, choose a contact list, and make it yours.</p></div> :
-        <div className="surface" style={{ overflowX: "auto" }}><Table className="campaign-table" aria-label="Email campaigns"><TableHead><TableRow><TableCell padding="checkbox"><Checkbox inputProps={{ "aria-label":"Select all matching campaigns" }} checked={allMatchingSelected} indeterminate={someMatchingSelected && !allMatchingSelected} disabled={bulkBusy || !visibleCampaigns.length} onChange={event => setSelectedCampaigns(previous => event.target.checked ? [...new Set([...previous,...visibleCampaigns.map(campaign => campaign.emailId)])] : previous.filter(name => !visibleCampaigns.some(campaign => campaign.emailId === name)))} /></TableCell><TableCell>Campaign</TableCell><TableCell>Status</TableCell><TableCell align="right">Accepted</TableCell><TableCell align="right">Delivered</TableCell><TableCell align="right">Opens</TableCell><TableCell align="right">Clicks</TableCell><TableCell align="right">Bounces</TableCell><TableCell align="right">Report</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead><TableBody>
+      <div className="toolbar"><label className="search-control"><Search size={17} /><input aria-label="Search campaigns" maxLength={150} placeholder="Search campaigns..." value={campaignSearch} onChange={event => setCampaignSearch(event.target.value)} /></label><span className="toolbar-meta">{total === null ? "Loading campaigns" : total + (total === 1 ? " campaign" : " campaigns")} · {selectedCampaigns.length} selected</span>{selectedCampaigns.length > 0 && <Button disabled={bulkBusy} onClick={() => { setSelectedCampaigns([]); setBulkError(""); }}>Clear selection</Button>}</div>
+      {listError && <Alert severity="error" action={<Button onClick={retry}>Retry</Button>}>{listError}</Alert>}
+      {listLoading && !campaigns.length ? <Box sx={{ p: 4, textAlign: "center" }}><CircularProgress size={26} aria-label="Loading campaigns" /></Box> : !listError && total === 0 && !campaignSearch.trim() ? <div className="empty-state"><Megaphone size={34} /><h3>Your next connection starts here</h3><p>Create your first campaign, choose a contact list, and make it yours.</p></div> :
+        <div className="surface" style={{ overflowX: "auto" }}><Table className="campaign-table" aria-label="Email campaigns"><TableHead><TableRow><TableCell padding="checkbox"><Checkbox inputProps={{ "aria-label":"Select loaded campaigns" }} checked={allMatchingSelected} indeterminate={someMatchingSelected && !allMatchingSelected} disabled={bulkBusy || !visibleCampaigns.length} onChange={event => setSelectedCampaigns(previous => event.target.checked ? [...new Set([...previous,...visibleCampaigns.map(campaign => campaign.emailId)])] : previous.filter(name => !visibleCampaigns.some(campaign => campaign.emailId === name)))} /></TableCell><TableCell>Campaign</TableCell><TableCell>Status</TableCell><TableCell align="right">Accepted</TableCell><TableCell align="right">Delivered</TableCell><TableCell align="right">Opens</TableCell><TableCell align="right">Clicks</TableCell><TableCell align="right">Bounces</TableCell><TableCell align="right">Report</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead><TableBody>
         {visibleCampaigns.map(campaign => <TableRow key={campaign.emailId}>
           <TableCell padding="checkbox"><Checkbox inputProps={{ "aria-label":"Select campaign " + campaign.emailId }} checked={selectedCampaigns.includes(campaign.emailId)} disabled={bulkBusy} onChange={event => setSelectedCampaigns(previous => event.target.checked ? [...new Set([...previous,campaign.emailId])] : previous.filter(name => name !== campaign.emailId))} /></TableCell>
           <TableCell><span className="campaign-name">{campaign.emailId}</span><span className="campaign-date">Created {formatDate(campaign.lastActivity)}</span></TableCell>
-          <TableCell><span className={"status-badge status-" + campaign.status}>{statusLabel(campaign.status)}</span><div className="campaign-progress"><CampaignProgress emailId={campaign.emailId} campaignStatus={campaign.status} visible={pageVisible} /></div></TableCell>
+          <TableCell><span className={"status-badge status-" + campaign.status}>{statusLabel(campaign.status)}</span><div className="campaign-progress"><CampaignProgress emailId={campaign.emailId} campaignStatus={campaign.status} visible={pageVisible} initialProgress={campaign.progress} /></div></TableCell>
           <TableCell align="right"><span className="metric-value">{campaign.totalSent ?? 0}</span></TableCell>
           <TableCell align="right">{campaign.deliveredCount ?? 0}</TableCell>
           <TableCell align="right">{campaign.totalOpens ?? 0}</TableCell><TableCell align="right">{campaign.totalClicks ?? 0}</TableCell>
@@ -511,8 +493,26 @@ export default function Campaigns() {
           <TableCell align="right"><Button variant="outlined" size="small" onClick={() => openAnalytics(campaign.emailId)}>View Details</Button></TableCell>
           <TableCell align="right"><IconButton aria-label={"Actions for " + campaign.emailId} aria-haspopup="menu" onClick={event => { setActionError(""); setActionMenu({ anchor:event.currentTarget, campaign }); }} disabled={actionBusy || bulkBusy}><MoreVertical size={19} /></IconButton></TableCell>
         </TableRow>)}
-        {!campaigns.some(campaign => campaign.emailId.toLowerCase().includes(campaignSearch.toLowerCase())) && <TableRow><TableCell colSpan={10}>No campaigns match your search.</TableCell></TableRow>}
+        {!campaigns.length && !listError && total !== null && <TableRow><TableCell colSpan={10}>No campaigns match your search.</TableCell></TableRow>}
         </TableBody></Table></div>}
+      {hasMore && <Box ref={loadSentinel} className="campaign-load-more">
+        {loadingMore ? <><CircularProgress size={18} aria-label="Loading more campaigns" /><span>Loading more campaigns...</span></> : <><span>{campaigns.length} loaded on this page</span><Button size="small" endIcon={<ChevronDown size={15} />} onClick={loadMore} disabled={!!listError}>Load remaining campaigns</Button></>}
+      </Box>}
+      <Box component="nav" aria-label="Campaign pagination" className="campaign-pagination">
+        <div className="campaign-pagination-summary" aria-live="polite" aria-atomic="true">
+          <span className="campaign-pagination-eyebrow">Campaigns</span>
+          <Typography component="span" className="campaign-pagination-range">{total === null ? "Loading..." : total === 0 ? "0 campaigns" : ((page - 1) * pageSize + 1) + " - " + Math.min(page * pageSize, total) + " of " + total + " campaigns"}</Typography>
+          {total > 0 && hasMore && <span className="campaign-pagination-hint">{campaigns.length} of {Math.min(pageSize, total - (page - 1) * pageSize)} on this page loaded</span>}
+        </div>
+        <div className="campaign-pagination-controls">
+          <FormControl size="small" className="campaign-pagination-size"><InputLabel id="campaign-page-size-label">Campaigns per page</InputLabel><Select labelId="campaign-page-size-label" label="Campaigns per page" value={pageSize} onChange={event => changeSize(Number(event.target.value))}>{[5,10,15,20].map(size => <MenuItem key={size} value={size}>{size}</MenuItem>)}</Select></FormControl>
+          <div className="campaign-pagination-navigation">
+            <Button className="campaign-page-step" variant="outlined" startIcon={<ChevronLeft size={16} />} onClick={() => setPage(page - 1)} disabled={page === 1 || listLoading}>Previous</Button>
+            <Pagination className="campaign-page-numbers" count={Math.max(1, Math.ceil((total || 0) / pageSize))} page={page} onChange={(_, value) => setPage(value)} disabled={listLoading || total === null || total === 0} hidePrevButton hideNextButton siblingCount={1} boundaryCount={1} shape="rounded" />
+            <Button className="campaign-page-step" variant="outlined" endIcon={<ChevronRight size={16} />} onClick={() => setPage(page + 1)} disabled={total === null || page * pageSize >= total || listLoading}>Next</Button>
+          </div>
+        </div>
+      </Box>
 
 
     </Box>

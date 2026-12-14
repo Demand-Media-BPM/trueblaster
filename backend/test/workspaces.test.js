@@ -868,3 +868,59 @@ test('bulk workbook contains ordered styled campaign sections, approved columns 
   finally {models.Campaign.exists=exists;}
   assert.deepEqual({campaigns:await models.Campaign.countDocuments(),recipients:await models.CampaignRecipient.countDocuments(),events:await models.CampaignEvent.countDocuments()},{...before,campaigns:before.campaigns+1});
 });
+
+
+test('paginated campaign list is bounded, isolated, searchable, and agrees with detailed analytics', async () => {
+  const workspace = await createWorkspace({ name:'Pagination', slug:'pagination', firstName:'Page', lastName:'Owner', email:'pagination@example.com', password:'pagination-password' });
+  const other = await createWorkspace({ name:'Other pagination', slug:'other-pagination', firstName:'Other', lastName:'Owner', email:'other-pagination@example.com', password:'pagination-password' });
+  const token = (await request('/login', { method:'POST', body:{ email:'pagination@example.com', password:'pagination-password' } })).body.token;
+  const owner = await models.User.findOne({ workspaceId: workspace._id });
+  const common = { workspaceId:workspace._id, createdBy:owner._id, subject:'Fixture', html:'<p>PRIVATE ORIGINAL CONTENT</p>', listId:new mongoose.Types.ObjectId(), listName:'List', senderEmail:'sender@example.com', scheduleTime:new Date(), status:'completed', provider:'sendgrid', trackingSource:'first_party', totalRecipients:3 };
+  const campaigns = await models.Campaign.insertMany(Array.from({length:25}, (_,i) => ({...common, name:'Page '+String(i).padStart(2,'0'), createdAt:new Date('2026-12-01T00:00:00Z')})));
+  await models.Campaign.create({...common, workspaceId:other._id, name:'FOREIGN'});
+  const target = campaigns.at(-1);
+  const recipients = await models.CampaignRecipient.insertMany([
+    {workspaceId:workspace._id,campaignId:target._id,contactId:new mongoose.Types.ObjectId(),email:'delivered@example.com',status:'delivered',deliveryStatus:'delivered',sendAt:new Date()},
+    {workspaceId:workspace._id,campaignId:target._id,contactId:new mongoose.Types.ObjectId(),email:'hard@example.com',status:'bounced',bounceStatus:'hard',messageId:'fixture'},
+    {workspaceId:workspace._id,campaignId:target._id,contactId:new mongoose.Types.ObjectId(),email:'soft@example.com',status:'failed',bounceStatus:'soft',providerMessageId:'fixture'},
+  ]);
+  for (const [type, provider] of [['open','trueblaster'],['open','trueblaster'],['click','trueblaster'],['open','sendgrid']])
+    await models.CampaignEvent.create({workspaceId:workspace._id,campaignId:target._id,recipientId:recipients[0]._id,type,provider,trackingSource:provider==='trueblaster'?'first_party':'sendgrid'});
+  const endpoint='/api/campaign/campaigns';
+  assert.equal((await request(endpoint)).status,401);
+  const first=await request(endpoint+'?pageSize=20',{token});
+  assert.equal(first.status,200,JSON.stringify(first.body)); assert.equal(first.body.total,25); assert.equal(first.body.items.length,10); assert.equal(first.body.hasMore,true);
+  assert.deepEqual(first.body.items.map(c=>c.emailId),campaigns.slice().reverse().slice(0,10).map(c=>c.name));
+  assert(!JSON.stringify(first.body).includes('PRIVATE ORIGINAL')); assert(!first.body.items.some(c=>c.emailId==='FOREIGN'));
+  const detail=(await request('/api/campaign/campaign-analytics?emailId='+encodeURIComponent(target.name),{token})).body;
+  for(const key of ['totalSent','deliveredCount','hardBounceCount','softBounceCount','totalOpens','totalClicks']) assert.equal(first.body.items[0][key],detail[key],key);
+  assert.equal(first.body.items[0].progress.processed,3);
+  // A new campaign between batches cannot shift the remainder of this page.
+  await models.Campaign.create({...common,name:'NEW AFTER FIRST BATCH'});
+  const tail=await request(endpoint+'?pageSize=20&offset=10&anchor='+first.body.anchor+'&after='+encodeURIComponent(first.body.nextCursor),{token});
+  assert.equal(tail.body.items.length,10); assert.equal(tail.body.hasMore,false); assert.equal(tail.body.total,25);
+  assert.deepEqual(tail.body.items.map(c=>c.emailId),campaigns.slice().reverse().slice(10,20).map(c=>c.name));
+  const next=await request(endpoint+'?page=2&pageSize=20&anchor='+first.body.anchor,{token}); assert.equal(next.body.items.length,5);
+  for(const size of [5,10,15,20]) {
+    const result=await request(endpoint+'?pageSize='+size,{token});assert.equal(result.body.items.length,Math.min(10,size));
+    if(size===15){const rest=await request(endpoint+'?pageSize=15&offset=10&anchor='+result.body.anchor+'&after='+encodeURIComponent(result.body.nextCursor),{token});assert.equal(rest.body.items.length,5);}
+  }
+  const search=await request(endpoint+'?search=pAgE%2002',{token});assert.equal(search.body.total,1);assert.equal(search.body.items[0].emailId,'Page 02');
+  assert.equal((await request(endpoint+'?search=%5B',{token})).body.total,0);
+  const empty=await request(endpoint+'?search=not-present',{token});assert.equal(empty.body.total,0);assert.deepEqual(empty.body.items,[]);
+  for(const query of ['page=0','page=-1','pageSize=11','offset=5','pageSize=20&offset=10','anchor=wrong','search='+ 'x'.repeat(151),'pageSize=20&offset=10&anchor='+first.body.anchor+'&after=bad']) assert.equal((await request(endpoint+'?'+query,{token})).status,400,query);
+  const clamped=await request(endpoint+'?page=999',{token});assert.equal(clamped.body.page,3);
+  const historical = await models.Campaign.create({...common,name:'Historical parity',trackingSource:'sendgrid',html:'<a data-tb-button="true" href="https://example.com/button">Go</a>'});
+  for (const event of [
+    {type:'open',userAgent:'Mozilla/5.0 Chrome/123.0'},
+    {type:'open',userAgent:'GoogleImageProxy'},
+    {type:'click',url:'https://example.com/button',userAgent:'Mozilla/5.0 Chrome/123.0'},
+    {type:'click',url:'https://example.com/ordinary',userAgent:'Mozilla/5.0 Chrome/123.0'},
+  ]) await models.CampaignEvent.create({workspaceId:workspace._id,campaignId:historical._id,recipientId:new mongoose.Types.ObjectId(),provider:'sendgrid',...event});
+  const historicalList=(await request(endpoint+'?search=Historical%20parity',{token})).body.items[0];
+  const historicalDetail=(await request('/api/campaign/campaign-analytics?emailId=Historical%20parity',{token})).body;
+  assert.equal(historicalList.totalOpens,historicalDetail.totalOpens);
+  assert.equal(historicalList.totalClicks,historicalDetail.totalClicks);
+  assert.equal(historicalList.totalOpens,1);assert.equal(historicalList.totalClicks,1);
+
+});

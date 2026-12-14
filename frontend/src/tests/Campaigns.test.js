@@ -18,6 +18,18 @@ jest.mock("@mui/x-date-pickers/LocalizationProvider", () => ({
   LocalizationProvider: (props) => props.children,
 }));
 jest.mock("@mui/x-date-pickers/AdapterDayjs", () => ({ AdapterDayjs: () => null }));
+// Adapt existing action/report fixtures to the new paginated list contract.
+function mockCampaignRequests(implementation) {
+  axios.get.mockImplementation(async (url, options) => {
+    if (!url.endsWith('/campaigns')) return implementation(url, options);
+    const { data: ids } = await implementation(url.replace(/campaigns$/, 'campaign-ids'), options);
+    const params = options.params;
+    const names = ids.slice().reverse().filter(name => name.toLowerCase().includes(params.search.toLowerCase()));
+    const offset = (params.page - 1) * params.pageSize + (params.offset || 0);
+    const items = await Promise.all(names.slice(offset, offset + Math.min(10, params.pageSize - (params.offset || 0))).map(emailId => implementation(url.replace(/campaigns$/, 'campaign-analytics'), { params: { emailId } }).then(response => response.data)));
+    return { data: { items, total: names.length, page: params.page, pageSize: params.pageSize, hasMore: false } };
+  });
+}
 beforeEach(() => {
   subscribeCampaignAnalytics.mockImplementation(() => () => {});
   subscribeCampaignAnalytics.mockClear();
@@ -25,7 +37,7 @@ beforeEach(() => {
   downloadBulkCampaignReports.mockReset(); downloadBulkCampaignReports.mockResolvedValue();
   axios.post.mockReset();
   axios.delete.mockReset();
-  axios.get.mockImplementation((url) =>
+  mockCampaignRequests((url) =>
     Promise.resolve({
       data: url.endsWith("/me")
         ? { workspace: { mailConfigured: true } }
@@ -71,7 +83,7 @@ test("campaign reports show real delivery metrics, SMTP reasons, and the privacy
     hardBounceCount: 1, softBounceCount: 0, uniqueOpens: 1, totalOpens: 2,
     uniqueClicks: 1, totalClicks: 1, openRate: 33.33, clickRate: 33.33, bounceRate: 33.33,
     unsubscribeCount: 1, unsubscribeRate: 33.33, deliveryRate: 66.67, totalRecipients: 4 };
-  axios.get.mockImplementation(url => Promise.resolve({ data:
+  mockCampaignRequests(url => Promise.resolve({ data:
     url.endsWith("/me") ? { workspace: { mailConfigured: true } } :
     url.endsWith("/campaign-ids") ? ["Delivery test"] :
     url.endsWith("/campaign-analytics") ? summary :
@@ -113,7 +125,7 @@ test('live snapshots update the existing report without visible connection contr
   const name='Live fixture';const cleanup=jest.fn();
   subscribeCampaignAnalytics.mockImplementation(()=>cleanup);
   const summary={emailId:name,trackingSource:'first_party',reportView:'all',totalSent:2,uniqueOpens:0,totalOpens:0};
-  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?[name]:url.endsWith('/campaign-analytics')?summary:[]}));
+  mockCampaignRequests(url=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?[name]:url.endsWith('/campaign-analytics')?summary:[]}));
   const rendered=render(<Campaigns/>);
   fireEvent.click(await screen.findByRole('button',{name:'View Details'}));
   await waitFor(()=>expect(subscribeCampaignAnalytics).toHaveBeenCalled());
@@ -132,7 +144,7 @@ test('live snapshots update the existing report without visible connection contr
 
 function campaignActionFixture() {
   const campaign={emailId:'Original',status:'completed',totalSent:1};
-  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?(campaign.deleted?[]:['Original']):url.endsWith('/contact-lists')?['Customers']:url.endsWith('/duplicate-campaign')?{emailId:'Original_copy',subject:'Copied subject',html:'<p>Original body</p>',css:'p{color:purple}',listName:'Customers',redirectUrl:'https://example.com/offer'}:url.endsWith('/campaign-analytics')?campaign:{}}));
+  mockCampaignRequests(url=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?(campaign.deleted?[]:['Original']):url.endsWith('/contact-lists')?['Customers']:url.endsWith('/duplicate-campaign')?{emailId:'Original_copy',subject:'Copied subject',html:'<p>Original body</p>',css:'p{color:purple}',listName:'Customers',redirectUrl:'https://example.com/offer'}:url.endsWith('/campaign-analytics')?campaign:{}}));
   return campaign;
 }
 test('duplicate opens a prefilled draft and only sends when explicitly submitted',async()=>{
@@ -162,17 +174,19 @@ test('a failed campaign deletion keeps the row and shows the server explanation'
 });
 
 function bulkFixture() {
-  axios.get.mockImplementation((url,options)=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?['Alpha','Beta','Gamma']:url.endsWith('/campaign-analytics')?{emailId:options.params.emailId,status:'completed'}:[]}));
+  mockCampaignRequests((url,options)=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?['Alpha','Beta','Gamma']:url.endsWith('/campaign-analytics')?{emailId:options.params.emailId,status:'completed'}:[]}));
 }
 test('bulk selection respects search and exports selected campaigns in screen order',async()=>{
   bulkFixture();render(<Campaigns/>);
   await screen.findByRole('checkbox',{name:'Select campaign Alpha'});
   expect(screen.getByRole('button',{name:'Export reports (0)'})).toBeDisabled();
   fireEvent.change(screen.getByLabelText('Search campaigns'),{target:{value:'Alpha'}});
-  fireEvent.click(screen.getByRole('checkbox',{name:'Select all matching campaigns'}));
+  await waitFor(() => expect(screen.queryByRole('checkbox',{name:'Select campaign Beta'})).not.toBeInTheDocument(), { timeout: 4000 });
+  await screen.findByRole('checkbox',{name:'Select campaign Alpha'});
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select loaded campaigns'}));
   expect(screen.getByRole('button',{name:'Export reports (1)'})).toBeEnabled();
   fireEvent.change(screen.getByLabelText('Search campaigns'),{target:{value:''}});
-  expect(screen.getByRole('checkbox',{name:'Select campaign Beta'})).not.toBeChecked();
+  expect(await screen.findByRole('checkbox',{name:'Select campaign Beta'})).not.toBeChecked();
   fireEvent.click(screen.getByRole('checkbox',{name:'Select campaign Beta'}));
   fireEvent.click(screen.getByRole('button',{name:'Export reports (2)'}));
   await screen.findByText('Excel report download started.');
@@ -195,7 +209,7 @@ test('bulk export errors retain selection instead of claiming an incomplete repo
 
 
 function performanceFixture(status = 'completed') {
-  axios.get.mockImplementation(url => Promise.resolve({ data:
+  mockCampaignRequests(url => Promise.resolve({ data:
     url.endsWith('/me') ? { workspace: { mailConfigured: true } } :
     url.endsWith('/campaign-ids') ? ['Performance'] :
     url.endsWith('/campaign-analytics') ? { emailId: 'Performance', status, totalRecipients: 2, totalSent: 2 } :
@@ -214,7 +228,7 @@ test('completed campaigns retain final progress without recurring progress reque
     performanceFixture(); render(<Campaigns />); await settlePolling();
     expect(requestCount('/send-campaign-progress')).toBe(1);
     for (let step = 0; step < 6; step++) await advancePolling(5000);
-    expect(requestCount('/campaign-ids')).toBe(7);
+    expect(requestCount('/campaigns')).toBe(7);
     expect(requestCount('/send-campaign-progress')).toBe(1);
   } finally { jest.useRealTimers(); }
 });
@@ -232,8 +246,8 @@ test('hidden tabs pause requests and refresh immediately when visible', async ()
     performanceFixture('running'); render(<Campaigns />); await settlePolling();
     setVisibility('hidden'); await settlePolling(); const before = axios.get.mock.calls.length;
     await advancePolling(30000); expect(axios.get.mock.calls.length).toBe(before);
-    const lists = requestCount('/campaign-ids'); setVisibility('visible'); await settlePolling();
-    expect(requestCount('/campaign-ids')).toBe(lists + 1);
+    const lists = requestCount('/campaigns'); setVisibility('visible'); await settlePolling();
+    expect(requestCount('/campaigns')).toBe(lists + 1);
     expect(requestCount('/send-campaign-progress')).toBe(2);
   } finally { setVisibility('visible'); jest.useRealTimers(); }
 });
@@ -243,8 +257,8 @@ test('analytics pauses the underlying list, keeps live updates, and reconnects o
     performanceFixture(); render(<Campaigns />); await settlePolling();
     fireEvent.click(screen.getByRole('button', { name: 'View Details' })); await settlePolling();
     expect(subscribeCampaignAnalytics).toHaveBeenCalledTimes(1);
-    const lists = requestCount('/campaign-ids'); await advancePolling(10000);
-    expect(requestCount('/campaign-ids')).toBe(lists);
+    const lists = requestCount('/campaigns'); await advancePolling(10000);
+    expect(requestCount('/campaigns')).toBe(lists);
     const callbacks = subscribeCampaignAnalytics.mock.calls[0][1];
     act(() => callbacks.onSnapshot({ summary: { emailId: 'Performance', uniqueOpens: 9, totalOpens: 12 }, details: [] }));
     expect(screen.getByText('9')).toBeInTheDocument();
@@ -253,6 +267,6 @@ test('analytics pauses the underlying list, keeps live updates, and reconnects o
     expect(axios.get.mock.calls.length).toBe(before);
     setVisibility('visible'); await settlePolling(); expect(subscribeCampaignAnalytics).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: 'Campaigns' })); await settlePolling();
-    expect(requestCount('/campaign-ids')).toBe(lists + 1);
+    expect(requestCount('/campaigns')).toBe(lists + 1);
   } finally { setVisibility('visible'); jest.useRealTimers(); }
 });

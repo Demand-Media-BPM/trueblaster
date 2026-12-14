@@ -74,6 +74,68 @@ async function deleteCampaign(req, res) {
   res.json({ success: true });
 }
 
+// List only the requested page/batch. Detailed analytics and email HTML stay in report endpoints.
+async function listCampaigns(req, res) {
+  const integer = (value, fallback, max) => {
+    if (value === undefined) return fallback;
+    if (typeof value !== "string" || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 0 || Number(value) > max)
+      throw new HttpError(400, "Invalid campaign pagination");
+    return Number(value);
+  };
+  const requestedPage = integer(req.query.page, 1, 1000000), pageSize = integer(req.query.pageSize, 10, 20);
+  const offset = integer(req.query.offset, 0, 10);
+  if (!requestedPage || ![5, 10, 15, 20].includes(pageSize) || ![0, 10].includes(offset) || offset >= pageSize)
+    throw new HttpError(400, "Invalid campaign pagination");
+  if (req.query.search !== undefined && (typeof req.query.search !== "string" || req.query.search.length > 150))
+    throw new HttpError(400, "Search must be at most 150 characters");
+  const search = (req.query.search || "").trim(), workspaceId = req.auth.workspaceId;
+  const filter = { workspaceId, ...(search ? { name: { $regex: require("../middleware/request").escapeRegex(search), $options: "i" } } : {}) };
+  let anchor = req.query.anchor;
+  if (anchor !== undefined && (typeof anchor !== "string" || !/^[a-f0-9]{24}$/i.test(anchor))) throw new HttpError(400, "Invalid campaign anchor");
+  if (!anchor) anchor = String((await Campaign.findOne(filter).sort({ _id: -1 }).select("_id").lean())?._id || "");
+  if (anchor) filter._id = { $lte: new mongoose.Types.ObjectId(anchor) };
+  const total = await Campaign.countDocuments(filter);
+  const page = Math.min(requestedPage, Math.max(1, Math.ceil(total / pageSize)));
+  const limit = Math.min(10, pageSize - offset);
+  let cursorFilter = {}, skip = (page - 1) * pageSize;
+  if (offset) {
+    if (!req.query.anchor || typeof req.query.after !== "string") throw new HttpError(400, "Missing campaign batch cursor");
+    const [date, id] = req.query.after.split("|");
+    if (!/^[a-f0-9]{24}$/i.test(id || "") || !date || !Number.isFinite(Date.parse(date))) throw new HttpError(400, "Invalid campaign batch cursor");
+    cursorFilter = { $or: [{ createdAt: { $lt: new Date(date) } }, { createdAt: new Date(date), _id: { $lt: new mongoose.Types.ObjectId(id) } }] };
+    skip = 0;
+  }
+  const campaigns = await Campaign.find({ ...filter, ...cursorFilter }).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit)
+    .select("name createdAt status totalRecipients provider trackingSource").lean();
+  const ids = campaigns.map(c => c._id), scope = { workspaceId, campaignId: { $in: ids } };
+  // Only historical SendGrid filtering needs original content to identify button destinations.
+  const legacyIds = campaigns.filter(c => c.provider === "sendgrid" && c.trackingSource !== "first_party").map(c => c._id);
+  const legacy = legacyIds.length ? await Campaign.find({ workspaceId, _id: { $in: legacyIds } }).lean() : [];
+  const engagement = campaigns.map(c => ({ campaignId: c._id, ...engagementFilter(legacy.find(old => String(old._id) === String(c._id)) || c, reportView(c)) }));
+  const exists = field => ({ $ne: [{ $type: "$" + field }, "missing"] });
+  const sum = condition => ({ $sum: { $cond: [condition, 1, 0] } });
+  const [recipients, events] = ids.length ? await Promise.all([
+    CampaignRecipient.aggregate([{ $match: scope }, { $group: { _id: "$campaignId",
+      sent: sum({ $or: [exists("messageId"), exists("providerMessageId"), exists("sendAt")] }),
+      processed: sum({ $not: [{ $in: ["$status", ["pending", "sending"]] }] }),
+      delivered: sum({ $or: [{ $eq: ["$deliveryStatus", "delivered"] }, { $and: [{ $ne: ["$provider", "sendgrid"] }, { $eq: ["$status", "delivered"] }] }] }),
+      hard: sum({ $eq: ["$bounceStatus", "hard"] }), soft: sum({ $eq: ["$bounceStatus", "soft"] }) } }]),
+    CampaignEvent.aggregate([{ $match: { ...scope, $or: engagement } }, { $group: { _id: { campaign: "$campaignId", type: "$type" }, total: { $sum: 1 } } }]),
+  ]) : [[], []];
+  const items = campaigns.map(c => {
+    const counts = recipients.find(r => String(r._id) === String(c._id)) || {};
+    const count = type => events.find(e => String(e._id.campaign) === String(c._id) && e._id.type === type)?.total || 0;
+    return { emailId: c.name, campaignId: String(c._id), status: c.status, lastActivity: c.createdAt,
+      totalRecipients: c.totalRecipients, totalSent: counts.sent || 0, deliveredCount: counts.delivered || 0,
+      hardBounceCount: counts.hard || 0, softBounceCount: counts.soft || 0, totalOpens: count("open"), totalClicks: count("click"),
+      progress: { sent: counts.sent || 0, processed: counts.processed || 0, total: c.totalRecipients, status: c.status } };
+  });
+  const last = campaigns.at(-1);
+  res.set("Cache-Control", "no-store").json({ items, total, page, pageSize, anchor,
+    hasMore: items.length === limit && offset + items.length < Math.min(pageSize, Math.max(0, total - (page - 1) * pageSize)),
+    nextCursor: last ? last.createdAt.toISOString() + "|" + last._id : null });
+}
+
 async function listCampaignIds(req, res) {
   res.json(
     (
@@ -616,6 +678,6 @@ async function progress(campaign) {
   return { sent, processed, total: campaign.totalRecipients, status: campaign.status };
 }
 
-module.exports = handlers({ exportBulkReport, duplicateCampaign, deleteCampaign, sendCampaign, listCampaignIds, listContactLists, getCampaignAnalytics, getCampaignDetails, getCampaignProgress, markBounce, exportCampaignCsv });
+module.exports = handlers({ listCampaigns, exportBulkReport, duplicateCampaign, deleteCampaign, sendCampaign, listCampaignIds, listContactLists, getCampaignAnalytics, getCampaignDetails, getCampaignProgress, markBounce, exportCampaignCsv });
 
 module.exports.closeAnalyticsStreams = closeAnalyticsStreams;

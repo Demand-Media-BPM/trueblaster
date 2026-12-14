@@ -62,3 +62,29 @@
 .template-select { width: 100%; border: 1px solid #d7ddd5; border-radius: 7px; background: #fff; color: #24342e; padding: 12px; font-size: 13px; min-height: 44px; margin: 5px 0 12px; }
 .template-select:disabled { color: #8a9485; background: #f8faf6; }
 .template-field .field-hint { margin: 12px 0 0; }
+
+/* Campaign pagination uses the same sage accents and white surfaces as the list. */
+.campaign-pagination { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-top: 18px; padding: 20px 22px; background: #fff; border: 1px solid var(--line); border-radius: 12px; }
+.campaign-pagination-summary { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.campaign-pagination-eyebrow { color: var(--muted); font-size: 10px; font-weight: 650; letter-spacing: 1px; text-transform: uppercase; }
+.campaign-pagination .campaign-pagination-range { color: var(--ink); font-size: 13px; font-weight: 600; line-height: 1.5; }
+.campaign-pagination-hint { color: var(--muted); font-size: 11px; }
+.campaign-pagination-controls { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
+.campaign-pagination .campaign-pagination-size { width: 172px; }
+.campaign-pagination-size .MuiOutlinedInput-root { border-radius: 8px; background: var(--canvas); font-size: 13px; }
+.campaign-pagination-size .MuiInputLabel-root { font-size: 13px; }
+.campaign-pagination-size .MuiOutlinedInput-notchedOutline { border-color: var(--line); }
+.campaign-pagination-navigation { display: flex; align-items: center; gap: 8px; }
+.campaign-pagination .campaign-page-step { min-height: 36px; border-color: var(--line); border-radius: 8px; padding: 6px 12px; color: var(--ink); font-size: 12px; white-space: nowrap; }
+.campaign-pagination .campaign-page-step:hover { background: #f0f5eb; border-color: #adc5aa; }
+.campaign-pagination .campaign-page-step.Mui-disabled { color: #9aa397; border-color: #edf0e9; }
+.campaign-page-numbers .MuiPagination-ul { flex-wrap: nowrap; gap: 2px; }
+.campaign-page-numbers .MuiPaginationItem-root { min-width: 34px; height: 36px; margin: 0; border-radius: 8px; color: var(--muted); font-size: 12px; }
+.campaign-page-numbers .MuiPaginationItem-root:hover { background: #f0f5eb; }
+.campaign-page-numbers .MuiPaginationItem-root.Mui-selected { background: #e7f1df; color: #146343; font-weight: 700; box-shadow: inset 0 0 0 1px #d7e6cc; }
+.campaign-page-numbers .MuiPaginationItem-root.Mui-selected:hover { background: #dcebd2; }
+.campaign-pagination button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.campaign-load-more { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; padding: 16px 12px 0; color: var(--muted); font-size: 12px; }
+.campaign-load-more .MuiButton-root { font-size: 12px; }
+@media (max-width: 1200px) { .campaign-pagination { align-items: flex-start; flex-direction: column; gap: 18px; } .campaign-pagination-controls { width: 100%; justify-content: space-between; gap: 16px; } }
+@media (max-width: 600px) { .campaign-pagination { padding: 17px 14px; } .campaign-pagination-controls { flex-direction: column; align-items: stretch; } .campaign-pagination .campaign-pagination-size { width: 100%; } .campaign-pagination-navigation { justify-content: space-between; gap: 4px; flex-wrap: wrap; } .campaign-page-numbers { order: 3; flex: 1 0 100%; display: flex; justify-content: center; margin-top: 10px; } .campaign-pagination .campaign-page-step { min-height: 40px; } }

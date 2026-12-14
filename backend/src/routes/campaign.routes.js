@@ -23,6 +23,7 @@ router.post("/mark-bounce", authenticate, controller.markBounce);
 router.post("/ses-webhook", express.text({ type: "*/*" }), webhook.handleSesWebhook);
 router.get("/campaign-analytics", authenticate, controller.getCampaignAnalytics);
 router.get("/campaign-details", authenticate, controller.getCampaignDetails);
+router.get("/campaigns", authenticate, controller.listCampaigns);
 router.get("/campaign-ids", authenticate, controller.listCampaignIds);
 router.get("/contact-lists", authenticate, controller.listContactLists);
 router.get("/track-unsubscribe", tracking.trackUnsubscribe);
