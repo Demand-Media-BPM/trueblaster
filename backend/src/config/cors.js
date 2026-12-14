@@ -10,6 +10,7 @@ const allowedOrigins = [
   "https://truesendr007.netlify.app",
   "https://app.demandmediaglobal.com",
   "https://api.demandmediaglobal.com",
+  "https://trueblaster.netlify.app",
 ];
 
 const corsOptions = {
