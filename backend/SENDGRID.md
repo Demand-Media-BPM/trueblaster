@@ -1,3 +1,100 @@
+## First-party tracking implementation report — 2 December 2026
+
+Status: local implementation complete; automated validation is recorded below. Ready for controlled manual inbox testing once the updated backend/frontend and the existing public HTTPS tunnel are running. Actual inbox rendering, image loading/caching and deployment proxy streaming still require manual verification.
+
+### Existing code reviewed
+
+The review covered the existing SendGrid Mail Send payload, immutable campaign/template snapshots, persisted recipient send attempts, signed tracking links, pixel/click/unsubscribe routes, suppression handling, provider Event Webhook, campaign summaries/contact details/CSV, IPinfo cache, metadata retention, authentication, CORS, server lifecycle and React polling/progress reporting.
+
+### What changed
+
+- Newly created campaigns snapshot `trackingSource=first_party`. Existing campaigns are not migrated or rewritten; historical SendGrid/legacy campaigns retain their source and default reporting behavior.
+- Each outgoing marketing copy gets exactly one TrueBlaster 1×1 transparent GIF pixel. Stored template HTML/CSS and stored campaign HTML/CSS remain unchanged. Test Mail previews do not create campaign tracking links or pixels.
+- Recognized buttons receive first-party redirect links after the existing campaign Redirect URL override is applied. Supported buttons use `data-tb-button="true"`, `.email-button`, `role="button"`, or an existing editor `data-tb-block="button"` container. Ordinary links and unsubscribe destinations stay intact.
+- HMAC-signed v2 tokens bind action, workspace, campaign, recipient and persisted send-attempt UUID. Click tokens also bind the destination and link ID. HTTP(S)-only destinations without embedded credentials are accepted. Changing a query-string URL cannot replace the signed destination. Tokens over the existing 4096-character verifier limit are rejected before sending.
+- Tracking uses the existing `/api/campaign/track-pixel` and `/api/campaign/track-click` routes and `campaign_events` collection. Every valid GET request inserts a distinct event; no IP/time-window deduplication is applied to first-party requests. HEAD probes validate the link but do not count as opens/clicks.
+- The pixel/redirect waits for its small MongoDB event write, not IPinfo. Pixel responses are transparent GIFs with no-store/no-cache headers; redirects use HTTP 302 and no-store/no-referrer headers. Valid public tracking navigation/image requests can reach token validation from webmail or opaque origins without granting JavaScript CORS access. Private API CORS restrictions remain.
+- Device/browser/OS parsing is immediate. Location enrichment runs from durable pending/leased records in the same event collection, independently of the campaign sending worker. Abandoned leases can be reclaimed after 30 seconds. Jobs are restricted to the configured project; an unconfigured worker cannot claim jobs. Retention cannot be undone by an in-flight IPinfo result.
+- SendGrid open/click tracking is disabled per message for new first-party campaigns, not account-wide. Delivery, bounce, deferred, dropped, complaint, unsubscribe and other provider webhooks remain intact. Provider engagement events, if received, are stored with their provider/source and excluded from first-party totals.
+- The existing report offers All recorded and Filtered estimates. Raw events are retained; classification fields hold derived decisions/reasons. Known scanners/machine signals are excluded from filtered counts; insufficient browser evidence and recognized image proxies remain uncertain. VPN/hosting flags alone do not establish a bot. Rapid multi-destination visits can be marked uncertain without discarding the requests. Same-link repeat requests remain countable.
+- Summary, contact details and CSV use the selected source and view consistently. The existing analytics API accepts `view=all` or `view=filtered`. New first-party campaigns default to All recorded.
+- The same authenticated campaign-analytics endpoint supports SSE via `Accept: text/event-stream`. It reconciles MongoDB about every two seconds, so changes from other backend processes are visible. Changed authoritative snapshots carry revision hashes. Connections send heartbeats, respect backpressure, rotate after five minutes and revalidate the user's session/workspace while open.
+- The existing React dashboard reconnects automatically, replaces counts rather than incrementing them, rejects duplicate frame IDs, reconciles after connection/focus/network recovery, and falls back to polling when streaming is unavailable. Stale HTTP requests cannot overwrite newer SSE snapshots. Pending view changes hide previous-view counts until the requested view arrives. A small Live/Connecting/Reconnecting/Auto-updating indicator and the engagement view selector preserve the current dashboard styling.
+- No new required environment variables or dependencies were introduced. The default trusted proxy is loopback, supporting a local nginx/ngrok proxy without trusting forwarded IPs from arbitrary remote clients; the existing TRUST_PROXY override remains available for other deployment topologies.
+
+### Updated metric definitions
+
+| Metric | All recorded | Filtered estimates |
+|---|---|---|
+| Unique opens | Distinct campaign recipients with at least one valid first-party pixel GET | Distinct recipients with at least one qualifying classified open |
+| Total opens | Every persisted valid pixel GET, including repeated/automated/uncertain requests | Total qualifying open events |
+| Unique clicks | Distinct campaign recipients with at least one valid signed button GET | Distinct recipients with at least one qualifying classified button click |
+| Total clicks | Every persisted valid signed button GET, including repeats | Total qualifying button-click events |
+
+Provider engagement does not add to these first-party metrics. Unique counts are per campaign recipient, not per device or IP. Existing percentage denominators remain the provider-accepted email count. Filtered statistics are estimates, not proof of human activity.
+
+### Application files modified
+
+| Existing file | Purpose |
+|---|---|
+| `backend/server.js` | Start/stop background enrichment, close analytics streams, trust loopback reverse proxies |
+| `backend/src/config/cors.js` | Permit public signed tracking requests from email/webmail contexts without broad CORS access |
+| `backend/src/middleware/auth.js` | Reuse session validation for long-lived authorized streams |
+| `backend/src/models/campaign.model.js` | Snapshot campaign tracking source |
+| `backend/src/models/campaignEvent.model.js` | Source, link and durable enrichment fields; enrichment lookup index declaration |
+| `backend/src/controller/mail.controller.js` | Attempt-bound tokens, outgoing-only pixel/button rewriting and per-message provider settings |
+| `backend/src/controller/tracking.controller.js` | First-party request accounting, signed redirects, asynchronous enrichment and recovery |
+| `backend/src/controller/engagement.controller.js` | Source-aware recorded/filtered matching and trusted first-party button classification |
+| `backend/src/controller/sendgrid.controller.js` | Preserve distinct provider event source |
+| `backend/src/controller/campaign.controller.js` | Source-aware summaries/details/CSV and authenticated SSE on the existing endpoint |
+| `frontend/src/pages/Campaigns.js` | Connect the existing report to SSE, reconciliation and selected-view export |
+| `frontend/src/component/CampaignAnalytics.js` | Existing report's view selector, connection indicator and accurate tooltips |
+| `frontend/src/styling/CampaignAnalytics.css` | Small live/view control styles |
+| `frontend/src/utilities/apiAuth.js` | Existing bearer-authenticated fetch support for the tunnel/stream |
+| `frontend/src/utilities/downloads.js` | Preserve selected view in CSV requests |
+
+Existing compatibility/interaction tests updated: `backend/test/lifecycle.test.js`, `backend/test/workspaces.test.js`, `frontend/src/tests/Campaigns.test.js`, `frontend/src/tests/CampaignAnalytics.test.js`.
+
+### Necessary new files
+
+- `frontend/src/utilities/campaignLive.js`: fetch-based SSE with bearer headers, frame parsing, reconnection, watchdog and duplicate-frame protection. Native EventSource cannot supply the existing bearer Authorization header.
+- `backend/test/firstParty.test.js`: disposable-database integration tests covering sending-copy generation, tracking routes, source isolation, enrichment, unsubscribe and SSE.
+- `frontend/src/tests/campaignLive.test.js`: stream parser, reconnect, fallback and cleanup tests.
+
+No new application, route group, database collection or external service was added. The enrichment lookup index is declared in the model and exercised only in disposable test databases during this work. Shared database automatic index creation remains disabled in local development; shared/production indexes were not inspected or changed. Ensure the declared index is installed through the normal approved production rollout before high-volume use.
+
+### Validation
+
+The backend test runner uses its owned disposable MongoDB replica set. Provider sending is mocked/forbidden, and IPinfo lookups in integration tests use fixtures. Coverage includes repeated same-second GETs, per-recipient uniqueness, no HEAD counts, token/action/workspace/attempt/project tampering, destination binding, unchanged stored source and styling, exactly one outgoing pixel, SendGrid retry idempotency and source separation, raw/filtered reporting, selected-view CSV, opaque/webmail origins, unsubscribe confirmation/suppression, stalled enrichment, lease recovery, retention races, cross-process MongoDB reconciliation, stream reconnection and expired-session disconnection. Frontend coverage includes split frames, duplicate revisions, interrupted/silent streams, fallback, authoritative snapshot application and view changes.
+
+Automated results: all 101 backend tests passed; the full frontend suite passed 56 tests, followed by a final focused analytics run of 9 passing tests after adding the view-loading guard (including its new regression case). The final optimized production build passed after that UI revision (main JavaScript about 754.45 kB gzip). The existing large-bundle advisory remains. No production application was started by the implementation work. No production data, SendGrid account/webhook settings, GitHub branches, AWS or Netlify deployment was changed. No live email was sent.
+
+### Manual campaign testing
+
+1. Confirm the local environment still points to the intended shared `trueblaster` database and `trueblaster-local` project. Keep the existing ngrok public URL, matching local webhook verification key, sender, compliance address and tracking secret. No new environment entries are needed.
+2. Check the local campaign queue and existing sending-worker setting before restarting the backend. Start the updated backend and frontend when ready for manual sending; keep ngrok forwarding to port 5000. This implementation does not change or enable the sending worker.
+3. Create a NEW campaign with only your own authorized inboxes. Previously sent emails cannot acquire the new pixel or redirect links. Use a built-in/editor button, or the supported button markers in an uploaded template. Check a blank Redirect URL preserves the button destination; check a separate campaign override redirects to the supplied destination.
+4. Manually send the campaign. Send Test Mail is a preview flow and does not exercise campaign tracking.
+5. Open the existing analytics report. Confirm All recorded is selected for the new campaign and the connection becomes Live (or Auto-updating if streaming is unavailable). Leave the report open while testing.
+6. Compare actual `/track-pixel` GETs in ngrok/network logs with Total opens. Each observed GET should add one; repeated events from the same recipient should not increase Unique opens. Opening/reloading an email without a network pixel request should not invent an event.
+7. Click the button and verify its destination. Each observed `/track-click` GET should add one recorded click; repeated clicks for that recipient keep Unique clicks at one. Ordinary/unsubscribe links must not add to the button-click counter.
+8. Switch to Filtered estimates and compare counts. Identified automated/uncertain events remain in All recorded and in storage. Confirm contact details and exported CSV match the selected view.
+9. Temporarily disconnect the browser network after sending has completed, reconnect, and verify the report reconciles without a manual refresh or duplicated increments. On later deployment, verify the API reverse proxy honors SSE streaming/no buffering and allows heartbeats; no deployment was performed here.
+10. Confirm IP/city/device details appear after enrichment or remain NA when unavailable. Confirm unsubscribe GET does not opt out immediately, confirmation POST adds the suppression, and a subsequent manually created campaign skips that address.
+11. Repeat with Windows Outlook/browser, Android mail/browser and Gmail/Outlook inboxes. Actual inbox HTML rendering, security scanning, image caching and browser/proxy behavior require these manual checks; automated tests cannot establish universal client behavior.
+
+### Remaining limitations and readiness
+
+- Pixel counts measure observed requests. Images can be blocked, prefetched or cached. No pixel can guarantee every human open/reload is observed.
+- Raw clicks can include scanners. Filtered classification can miss automation or exclude genuine activity. A signed redirect proves a valid tracking link was requested, not that a human deliberately clicked it.
+- Forwarding an email retains the original recipient/attempt attribution. IP geolocation is approximate and may describe a proxy/carrier; user-agent device parsing is inferred.
+- A durable MongoDB write is required before acknowledging an event; a database outage can prevent recording. IPinfo failures do not prevent counters or redirects, but location can remain NA. The existing metadata retention policy remains in force.
+- Long-lived tracking URLs require the correct public backend and a stable tracking secret. Tunnel downtime and email-client caching can affect observations; a later provider webhook cannot reconstruct first-party requests the backend never received.
+- SSE normally reconciles within roughly two seconds plus database/network latency. It uses MongoDB reconciliation rather than a new broker/change-stream requirement. Browser/network/proxy failures fall back to polling. Large-campaign throughput/load testing is not a production certification delivered by these local tests.
+- Ready for controlled manual campaign testing after the updated local processes are restarted. Production rollout remains a separate, unperformed step after real inbox and reverse-proxy checks.
+
+---
+
 # TrueBlaster SendGrid implementation and operations
 
 **Current local-only readiness, safeguards, enrichment and startup instructions:** [LOCAL_TESTING.md](LOCAL_TESTING.md). No production deployment is authorized by that report.
@@ -465,3 +562,13 @@ the old SES worker on as an automatic retry strategy. Do not disable either pre-
 - Cheerio 1.0.0, already installed and locked through Juice, is now an explicit backend dependency for
   HTML inspection. No provider keys, real organization address, live database settings or account settings
   were changed. No deployment or live email send was performed.
+
+
+## Estimated engagement (25 November 2026)
+
+Opens and button clicks now use filtered estimates in summary, contact details and CSV. Raw webhook events remain stored with engagementStatus, engagementReason and engagementVersion. Machine opens and recognized scanner agents are excluded; absent browser evidence and recognizable image proxies remain uncertain. VPN/hosting flags alone do not establish automation. Button matching uses campaign HTML, personalisation and overrides. Shared button/ordinary-link destinations are uncertain; unsubscribe and ordinary links are excluded. Three distinct destinations visited within one second of an event make the estimated clicks in that window uncertain. Same-link repeats with distinct provider event IDs count; webhook retries do not. Historical records are filtered conservatively at read time without rewriting them. The summary API retains engagementAudit raw/excluded counts. No new environment variables, live email sends or deployment are required for this change.
+
+
+### Contact metadata source update — 3 December 2026
+
+Contact details and CSV now take IP, location, network and device/browser/OS metadata only from the latest qualifying click in the selected engagement view. Before any qualifying click, these fields are NA. Later opens do not replace click metadata, and missing fields on the latest click are not borrowed from older clicks or opens. Open totals, unique counts, Last Open and Last activity remain independent. Stored raw open metadata is retained; no records are migrated or rewritten by viewing the report.

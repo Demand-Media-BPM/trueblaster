@@ -5,6 +5,7 @@ const workspaceSchema = new mongoose.Schema(
   {
     name: { type: String, required: true },
     slug: { type: String, required: true },
+    testListRevision: { type: Number, default: 0 },
     active: { type: Boolean, default: true },
     senderEmail: { type: String, default: "" },
     // Administrative configuration only; signup and campaign requests cannot set these approvals.

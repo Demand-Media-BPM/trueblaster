@@ -60,10 +60,10 @@ function verify(token, purpose) {
 }
 
 // Authenticate requests and derive workspace ownership.
-const authenticate = asyncHandler(async (req, res, next) => {
+async function resolveSession(authorization) {
   let token;
   try {
-    const header = req.get("Authorization") || "";
+    const header = authorization || "";
     if (!header.startsWith("Bearer ")) throw new Error("Missing token");
     token = verify(header.slice(7), "auth");
   } catch {
@@ -77,9 +77,14 @@ const authenticate = asyncHandler(async (req, res, next) => {
   });
   const workspace = user && (await Workspace.findOne({ _id: user.workspaceId, active: true }));
   if (!user || !workspace) throw new HttpError(401, "Session is no longer valid");
-  req.auth = { userId: user._id, workspaceId: user.workspaceId, role: user.role };
-  req.workspace = workspace;
+  return { auth: { userId: user._id, workspaceId: user.workspaceId, role: user.role }, workspace };
+}
+
+const authenticate = asyncHandler(async (req, res, next) => {
+  const session = await resolveSession(req.get("Authorization"));
+  req.auth = session.auth;
+  req.workspace = session.workspace;
   next();
 });
 
-module.exports = { authenticate, hashPassword, verifyPassword, sign, verify };
+module.exports = { resolveSession, authenticate, hashPassword, verifyPassword, sign, verify };

@@ -168,3 +168,31 @@ test("zero-font layout containers retain visible child addresses and unsubscribe
 test("a wholly hidden email body cannot hide an automatically appended footer", () => {
   assert.throws(() => render(sample('<html><body style="display:none"><p>Message</p></body></html>'), recipient), /Make the email body visible/);
 });
+
+test("template button URLs survive without a campaign override", () => {
+  const html='<p><a class="email-button" data-tb-button="true" href="https://example.com/template?x=1&amp;y=2">Edited button</a></p><a href="{{unsubscribeUrl}}">Unsubscribe</a>';
+  const campaign=sample(html);const before=JSON.stringify(campaign);
+  const $=cheerio.load(render(campaign,recipient));
+  assert.equal($('.email-button').attr('href'),'https://example.com/template?x=1&y=2');
+  assert.equal(JSON.stringify(campaign),before);
+});
+
+test("campaign override changes buttons only and preserves unsubscribe, ordinary links and styling", () => {
+  const html='<!doctype html><html><head><title>Keep title</title><style>.email-button{color:purple}</style></head><body><a class="email-button" href="https://example.com/original">Starter button</a><a data-tb-button="true" href="https://example.com/second">Editor button</a><table data-tb-block="button"><tr><td><a href="https://example.com/legacy">Existing editor button</a></td></tr></table><a href="https://example.com/article">Article</a><a class="email-button" href="{{unsubscribeUrl}}">Unsubscribe</a></body></html>';
+  const campaign=sample(html,{redirectUrl:'https://example.com/campaign?x=1&y=2'});const before=JSON.stringify(campaign);
+  const $=cheerio.load(render(campaign,recipient));
+  for(const label of ['Starter button','Editor button','Existing editor button'])assert.equal($('a').filter((_,link)=>$(link).text()===label).attr('href'),campaign.redirectUrl);
+  assert.equal($('a').filter((_,link)=>$(link).text()==='Article').attr('href'),'https://example.com/article');
+  assert.equal($('a').filter((_,link)=>$(link).text()==='Unsubscribe').attr('href'),trackingUrl(campaign,recipient,'unsubscribe'));
+  assert($('.email-button').first().attr('style').includes('purple'));
+  assert.equal($('title').text(),'Keep title');assert.equal($('html').length,1);assert.equal($('body').length,1);
+  assert.equal(JSON.stringify(campaign),before);
+});
+
+test("button override respects approved external unsubscribe and rejects unsafe URLs", () => {
+  const external='https://example.com/preferences';
+  const campaign=sample('<a role="button" href="'+external+'">Preferences</a><a data-tb-button="true" href="https://example.com/start">Go</a>',{redirectUrl:'https://example.com/new',compliance:{postalAddress:ADDRESS,approvedUnsubscribeUrls:[external]}});
+  const $=cheerio.load(render(campaign,recipient));
+  assert.equal($('a').first().attr('href'),external);
+  for(const redirectUrl of ['javascript:alert(1)','https://user:password@example.com','not a URL'])assert.throws(()=>render({...campaign,redirectUrl},recipient),/redirect URL|Redirect URL/);
+});

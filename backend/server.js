@@ -13,7 +13,8 @@ const registerRoutes = require("./src/routes");
 // Shared HTTP middleware runs before the application routes.
 const app = express();
 app.disable("x-powered-by");
-app.set("trust proxy", process.env.TRUST_PROXY || false);
+// Trust only a local reverse proxy by default (ngrok/nginx); remote clients cannot forge forwarded IPs.
+app.set("trust proxy", process.env.TRUST_PROXY || "loopback");
 app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 app.use("/api/webhooks", require("./src/routes/webhook.routes"));
@@ -45,6 +46,7 @@ async function main() {
     server.once("error", reject);
     server.listen(port, resolve);
   });
+  const stopTrackingEnrichment = require("./src/controller/tracking.controller").startTrackingEnrichment();
   const stopWorker =
     process.env.ENABLE_CAMPAIGN_WORKER === "true"
       ? startWorker()
@@ -57,8 +59,10 @@ async function main() {
     stopping = true;
     const timeout = setTimeout(() => process.exit(1), 45000);
     timeout.unref();
+    require("./src/controller/campaign.controller").closeAnalyticsStreams();
     await new Promise((resolve) => server.close(resolve));
     await stopWorker();
+    await stopTrackingEnrichment();
     stopMetadataRetention();
     await mongoose.disconnect();
     clearTimeout(timeout);

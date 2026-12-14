@@ -1,4 +1,4 @@
-import { downloadCampaignCsv } from "../utilities/downloads";
+import { downloadCampaignCsv, downloadBulkCampaignReports } from "../utilities/downloads";
 import { authFetch } from "../utilities/apiAuth";
 jest.mock("../utilities/apiAuth", () => ({ authFetch: jest.fn() }));
 beforeEach(() => {
@@ -22,4 +22,20 @@ test("successful exports encode the campaign name and clean up the temporary URL
   expect(click).toHaveBeenCalled();
   expect(window.URL.revokeObjectURL).toHaveBeenCalledWith("blob:test");
   click.mockRestore();
+});
+
+test('bulk exports post selected names and download only a valid workbook response',async()=>{
+  jest.useFakeTimers();const click=jest.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+  try {
+    authFetch.mockResolvedValue({ok:true,headers:{get:name=>name==='Content-Type'?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'attachment; filename="reports.xlsx"'},blob:async()=>new Blob(['PK workbook'])});
+    await downloadBulkCampaignReports(['Beta','Alpha']);
+    expect(JSON.parse(authFetch.mock.calls[0][1].body)).toEqual({emailIds:['Beta','Alpha']});expect(authFetch.mock.calls[0][1].method).toBe('POST');
+    expect(click.mock.instances[0].download).toBe('reports.xlsx');jest.runOnlyPendingTimers();expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:test');
+  } finally {click.mockRestore();jest.useRealTimers();}
+});
+test('bulk API errors and unexpected HTML never become downloaded Excel files',async()=>{
+  authFetch.mockResolvedValue({ok:false,json:async()=>({error:'Campaign is not accessible'})});
+  await expect(downloadBulkCampaignReports(['Private'])).rejects.toThrow('Campaign is not accessible');
+  authFetch.mockResolvedValue({ok:true,headers:{get:()=> 'text/html'}});
+  await expect(downloadBulkCampaignReports(['Alpha'])).rejects.toThrow('did not return an Excel report');expect(window.URL.createObjectURL).not.toHaveBeenCalled();
 });

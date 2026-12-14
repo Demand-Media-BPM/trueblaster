@@ -1,0 +1,15 @@
+.campaign-preview-title { display:flex; justify-content:space-between; align-items:center; }
+.campaign-preview-layout { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:24px; align-items:start; }
+.campaign-preview-main { min-width:0; }
+.campaign-preview-envelope { border:1px solid #dde5da; border-radius:10px; padding:16px; margin-bottom:16px; overflow-wrap:anywhere; font-size:13px; }
+.campaign-preview-envelope p { margin:10px 0 0; }
+.campaign-preview-envelope span { color:#6f7e73; margin-right:12px; }
+.campaign-preview-main .MuiToggleButton-root { gap:7px; }
+.campaign-preview-stage { margin-top:16px; padding:16px; background:#f3f5f0; border-radius:10px; overflow:auto; }
+.campaign-preview-frame { display:block; border:0; background:white; width:100%; height:60vh; min-height:350px; margin:0 auto; }
+.campaign-preview-frame.is-mobile { width:375px; max-width:100%; }
+.campaign-preview-options { border:1px solid #dde5da; border-radius:10px; padding:20px; }
+.campaign-preview-options h3 { margin:0 0 16px; font-size:15px; }
+.campaign-preview-options form { margin-top:28px; }
+.campaign-preview-help { font-size:12px; line-height:1.7; color:#6f7e73; }
+@media(max-width:800px) { .campaign-preview-layout { grid-template-columns:minmax(0,1fr); } .campaign-preview-stage { padding:8px; } }

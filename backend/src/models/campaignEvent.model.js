@@ -14,6 +14,12 @@ const campaignEventSchema = new mongoose.Schema(
     occurredAt: { type: Date, default: Date.now },
     dedupeKey: String,
     provider: String,
+    trackingSource: String,
+    sendgridProject: String,
+    linkId: String,
+    enrichmentStatus: { type: String, enum: ["pending", "processing", "complete"] },
+    enrichmentLeaseUntil: Date,
+    enrichmentAttempts: Number,
     providerEvent: String,
     providerEventId: String,
     messageId: String,
@@ -26,6 +32,10 @@ const campaignEventSchema = new mongoose.Schema(
     url: String,
     userAgent: String,
     machineOpen: Boolean,
+    engagementStatus: { type: String, enum: ["estimated", "automated", "uncertain", "non_button"] },
+    engagementReason: String,
+    engagementVersion: Number,
+    isButtonClick: Boolean,
     organization: String,
     asn: String,
     networkProxy: Boolean,
@@ -46,6 +56,9 @@ const campaignEventSchema = new mongoose.Schema(
   { timestamps: true, collection: "campaign_events" }
 );
 
+// Durable enrichment claims stay bounded to this project and pending work.
+campaignEventSchema.index({ sendgridProject: 1, enrichmentStatus: 1, occurredAt: 1, enrichmentLeaseUntil: 1 },
+  { partialFilterExpression: { provider: "trueblaster", trackingSource: "first_party" } });
 campaignEventSchema.index({ occurredAt: 1, metadataAnonymizedAt: 1 });
 campaignEventSchema.index({ workspaceId: 1, campaignId: 1, recipientId: 1, type: 1 });
 campaignEventSchema.index({ workspaceId: 1, campaignId: 1, occurredAt: -1 });

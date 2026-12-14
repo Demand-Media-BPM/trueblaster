@@ -21,7 +21,9 @@ const corsOptions = {
       callback(null, true);
     } else {
       console.error("⛔ CORS blocked origin:", origin);
-      callback(new Error("Not allowed by CORS"));
+      const error = new Error("Not allowed by CORS");
+      error.status = 403;
+      callback(error);
     }
   },
   credentials: true,
@@ -29,4 +31,13 @@ const corsOptions = {
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 };
 
-module.exports = corsOptions;
+// Sandboxed browser/email flows may submit an unsubscribe form with an opaque origin.
+// Allow only this public route to validate its signed token; do not grant CORS access.
+module.exports = function corsForRequest(req, callback) {
+  const opaqueUnsubscribe = req.headers.origin === "null" &&
+    ["GET", "POST"].includes(req.method) &&
+    /^\/api\/campaign\/track-unsubscribe\/?$/.test(req.path);
+  // Images and link navigation from webmail are public, token-validated requests.
+  const publicTracking = ["GET", "HEAD"].includes(req.method) && /^\/api\/campaign\/track-(?:pixel|click)\/?$/.test(req.path);
+  callback(null, opaqueUnsubscribe || publicTracking ? { ...corsOptions, origin: false } : corsOptions);
+};

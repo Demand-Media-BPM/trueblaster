@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { classifyEngagement, flagRapidLinkActivity } = require("./engagement.controller");
 const mongoose = require("mongoose");
 const { engagementMetadata } = require("./tracking.controller");
 const Campaign = require("../models/campaign.model");
@@ -106,13 +107,16 @@ async function applyEvent(event) {
       const classification = classify(event);
       const occurredAt = new Date(timestamp * 1000);
       await Event.create([{ ...scope, type: TYPES[event.event], occurredAt, dedupeKey,
-        provider: "sendgrid", providerEvent: event.event, providerEventId: text(event.sg_event_id, 300),
+        provider: "sendgrid", trackingSource: "sendgrid", providerEvent: event.event, providerEventId: text(event.sg_event_id, 300),
         messageId: text(event.sg_message_id, 500), sendAttemptId: event.tb_attempt_id,
         reason: text(event.reason), response: text(event.response), smtpStatus: text(event.status, 80),
         classification, bounceClassification: text(event.bounce_classification, 120), url: text(event.url, 8192),
         ...metadata, machineOpen: event.sg_machine_open === true,
+        ...classifyEngagement(event, metadata, campaign, recipient),
         attempt: text(String(event.attempt ?? ""), 40), asmGroupId: Number.isInteger(event.asm_group_id) ? event.asm_group_id : undefined,
       }], { session });
+
+      if (event.event === "click") await flagRapidLinkActivity(Event, scope, occurredAt, session);
 
       // Update one recipient in this transaction to serialize concurrent event projections.
       if (event.event === "processed") recipient.processedAt = recipient.processedAt || occurredAt;

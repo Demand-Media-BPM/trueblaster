@@ -1,3 +1,4 @@
+const { engagementFilter } = require("./engagement.controller");
 const Campaign = require("../models/campaign.model");
 const CampaignRecipient = require("../models/campaignRecipient.model");
 const ContactList = require("../models/contactList.model");
@@ -23,6 +24,56 @@ async function sendCampaign(req, res) {
   });
 }
 
+// Duplicate is a read-only draft. Submitting the ordinary create form makes fresh recipients/tokens.
+async function duplicateCampaign(req, res) {
+  const campaign = await findCampaign(req.auth.workspaceId, req.query.emailId);
+  const base = campaign.name.slice(0, 130) + "_copy";
+  const existing = await Campaign.find({ workspaceId: req.auth.workspaceId, name: { $regex: "^" + require("../middleware/request").escapeRegex(base) } }).select("name").lean();
+  const names = new Set(existing.map(row => row.name));
+  let name = base, count = 2;
+  while (names.has(name)) name = base + "_" + count++;
+  const list = await ContactList.findOne({ _id: campaign.listId, workspaceId: req.auth.workspaceId }).lean();
+  const Template = require("../models/template.model");
+  let templateId = "";
+  if (campaign.templateId) {
+    const template = await Template.findOne({ _id: campaign.templateId, workspaceId: req.auth.workspaceId }).select("_id").lean();
+    templateId = template ? String(template._id) : "";
+  } else {
+    // Older campaigns did not store a reference. Only an unambiguous exact match is safe.
+    const matches = await Template.find({ workspaceId: req.auth.workspaceId, $expr: { $and: [{ $eq: [{ $trim: { input: { $ifNull: ["$html", ""] } } }, campaign.html.trim()] }, { $eq: [{ $ifNull: ["$css", ""] }, campaign.css || ""] }] } }).select("_id").limit(2).lean();
+    if (matches.length === 1) templateId = String(matches[0]._id);
+  }
+  res.set("Cache-Control", "no-store").json({ templateId, emailId: name, subject: campaign.subject, html: campaign.html,
+    css: campaign.css || "", redirectUrl: campaign.redirectUrl || "", listName: list?.name || "",
+    warning: list ? "" : "The original contact list no longer exists. Select another list before sending." });
+}
+
+async function deleteCampaign(req, res) {
+  const name = required(req.body.emailId, "Campaign", 150), workspaceId = req.auth.workspaceId;
+  await mongoose.connection.transaction(async session => {
+    // Deleting this document competes atomically with the worker's claim/lease write.
+    const campaign = await Campaign.findOneAndDelete({ workspaceId, name, status: { $nin: ["running", "needs_review"] },
+      $or: [{ leaseUntil: { $exists: false } }, { leaseUntil: null }, { leaseUntil: { $lte: new Date() } }] }, { session });
+    if (!campaign) {
+      if (await Campaign.exists({ workspaceId, name }).session(session))
+        throw new HttpError(409, "This campaign is sending or requires delivery review. Resolve it before deleting.");
+      throw new HttpError(404, "Campaign not found");
+    }
+    const scope = { workspaceId, campaignId: campaign._id };
+    if (await CampaignRecipient.exists({ ...scope, status: { $in: ["sending", "unknown"] } }).session(session))
+      throw new HttpError(409, "Some sends are unconfirmed. Resolve delivery status before deleting.");
+    const sent = await CampaignRecipient.find({ ...scope, $or: [{ sendAt: { $exists: true } }, { messageId: { $exists: true } },
+      { providerMessageId: { $exists: true } }, { sendAttemptId: { $exists: true } }] }).session(session).lean();
+    if (sent.length) await require("../models/campaignLink.model").insertMany(sent.map(recipient => ({
+      _id: recipient._id, ...scope, email: recipient.email, trackingSource: campaign.trackingSource,
+      sendgridProject: campaign.sendgridProject, sendAttemptId: recipient.sendAttemptId, redirectUrl: campaign.redirectUrl || "",
+    })), { session });
+    await CampaignEvent.deleteMany(scope, { session });
+    await CampaignRecipient.deleteMany(scope, { session });
+  });
+  res.json({ success: true });
+}
+
 async function listCampaignIds(req, res) {
   res.json(
     (
@@ -42,12 +93,73 @@ async function listContactLists(req, res) {
   );
 }
 
+const analyticsStreams = new Set();
+
+function closeAnalyticsStreams() {
+  for (const response of analyticsStreams) response.end();
+}
+
+async function streamCampaignAnalytics(req, res, initialCampaign) {
+  const { resolveSession } = require("../middleware/auth");
+  const crypto = require("crypto");
+  const authorization = req.get("Authorization");
+  const workspaceId = String(req.auth.workspaceId);
+  const name = initialCampaign.name;
+  let closed = false, busy = false, backpressure = false, previous = "";
+  res.set({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-store, no-transform", "X-Accel-Buffering": "no", "Connection": "keep-alive" });
+  res.setTimeout(0);
+  res.flushHeaders();
+  analyticsStreams.add(res);
+  const send = async () => {
+    if (closed || busy || backpressure) return;
+    busy = true;
+    try {
+      const session = await resolveSession(authorization);
+      if (String(session.auth.workspaceId) !== workspaceId) throw new HttpError(401, "Session is no longer valid");
+      const campaign = await findCampaign(req.auth.workspaceId, name);
+      const view = reportView(campaign, req.query.view);
+      const [report, rows] = await Promise.all([summary(campaign, view), details(campaign, view)]);
+      if (closed) return;
+      const body = JSON.stringify({ summary: report, details: rows });
+      const revision = crypto.createHash("sha256").update(body).digest("hex");
+      if (revision !== previous) {
+        previous = revision;
+        backpressure = !res.write(`id: ${revision}\nevent: analytics\ndata: ${body}\n\n`);
+      }
+    } catch (error) {
+      if (!closed) {
+        res.write(`event: ${error.status === 401 ? "auth-expired" : "reconnect"}\ndata: {}\n\n`);
+        res.end();
+      }
+    } finally { busy = false; }
+  };
+  const timer = setInterval(send, 2000);
+  const heartbeat = setInterval(() => { if (!closed && !backpressure) backpressure = !res.write(": heartbeat\n\n"); }, 15000);
+  const rotate = setTimeout(() => res.end(), 5 * 60 * 1000);
+  const cleanup = () => { closed = true; clearInterval(timer); clearInterval(heartbeat); clearTimeout(rotate); analyticsStreams.delete(res); };
+  res.on("drain", () => { backpressure = false; });
+  res.on("close", cleanup);
+  send();
+}
+
+function reportView(campaign, requested) {
+  if (requested !== undefined && !["all", "filtered"].includes(requested)) throw new HttpError(400, "Unknown engagement view");
+  return requested || (campaign.trackingSource === "first_party" ? "all" : "filtered");
+}
+
 async function getCampaignAnalytics(req, res) {
-  res.json(await summary(await findCampaign(req.auth.workspaceId, req.query.emailId)));
+  const campaign = await findCampaign(req.auth.workspaceId, req.query.emailId);
+  const view = reportView(campaign, req.query.view);
+  if (req.get("accept")?.includes("text/event-stream")) return streamCampaignAnalytics(req, res, campaign);
+  const report = await summary(campaign, view);
+  // Email source is requested only for the report preview, never for the campaign list.
+  if (req.query.includeContent === "true") { report.html = campaign.html; report.css = campaign.css; }
+  res.set("Cache-Control", "no-store").json(report);
 }
 
 async function getCampaignDetails(req, res) {
-  res.json(await details(await findCampaign(req.auth.workspaceId, req.query.emailId)));
+  const campaign = await findCampaign(req.auth.workspaceId, req.query.emailId);
+  res.set("Cache-Control", "no-store").json(await details(campaign, reportView(campaign, req.query.view)));
 }
 
 async function getCampaignProgress(req, res) {
@@ -119,56 +231,125 @@ async function markBounce(req, res) {
   res.json({ success: true });
 }
 
+const REPORT_FIELDS = ["Campaign", "Email", "Delivery status", "Bounced", "Unsubscribed", "Send At", "Last activity",
+    "Open count", "Click count", "Last Open", "Last Click", "IP", "City", "Region", "Country", "Device", "Browser", "OS", "ProcessedAt", "ClickedURL"];
+
+function campaignReportRecords(campaign, rows) {
+  const value = input => input === undefined || input === null || (typeof input === "string" && (!input.trim() || /^(?:n\/?a|unknown|\?)$/i.test(input.trim()))) ? "NA" : input;
+  const timestamp = input => input instanceof Date ? input.getTime() : Date.parse(input);
+  const date = input => input && Number.isFinite(timestamp(input)) ? new Date(input).toISOString() : "NA";
+  const labels = { pending:"Pending", queued:"Queued", scheduled:"Scheduled", running:"Sending", sending:"Sending", completed:"Completed",
+    needs_review:"Needs review", accepted:"Accepted", processed:"Processed", deferred:"Deferred", blocked:"Temporarily blocked",
+    blocked_permanent:"Permanent message block", dropped:"Dropped", hard_bounce:"Hard bounce", bounce_unclassified:"Bounce (unclassified)",
+    delivered:"Delivered", bounced:"Bounced", failed:"Failed", skipped:"Skipped" };
+
+  const records = rows.map(row => {
+    const delivery = value(row.deliveryStatus || row.status), bounce = value(row.bounceStatus);
+    const latest = [row.sendAt, row.processedAt, row.lastDeliveryEventAt, row.lastOpen, row.lastClick, row.lastEngagementAt]
+      .filter(input => input && Number.isFinite(timestamp(input))).sort((a,b) => timestamp(b) - timestamp(a))[0];
+    const record = {
+      Campaign: campaign.name, Email: value(row.recipientId || row.recipient),
+      "Delivery status": labels[delivery] || delivery,
+      Bounced: bounce === "NA" ? "NA" : String(bounce).charAt(0).toUpperCase() + String(bounce).slice(1),
+      Unsubscribed: row.unsubscribe === true ? "Yes" : row.unsubscribe === false ? "No" : "NA",
+      "Send At": date(row.sendAt), "Last activity": date(latest),
+      "Open count": value(row.totalOpen), "Click count": value(row.totalClick),
+      "Last Open": date(row.lastOpen), "Last Click": date(row.lastClick), IP: value(row.ip), City: value(row.city),
+      Region: value(row.region), Country: value(row.country), Device: value(row.device), Browser: value(row.browser), OS: value(row.os),
+      ProcessedAt: date(row.processedAt), ClickedURL: value(row.clickedUrl),
+    };
+    return record;
+  });
+  return records;
+}
+
+// Generate to an owned temporary file first: failures never produce a partial workbook.
+async function exportBulkReport(req, res) {
+  const input = req.body.emailIds;
+  if (!Array.isArray(input) || !input.length || input.length > 500)
+    throw new HttpError(400, "Select between 1 and 500 campaigns to export");
+  const names = input.map(name => required(name, "Campaign name", 150));
+  if (new Set(names).size !== names.length) throw new HttpError(400, "Select each campaign only once");
+  const workspaceId = req.auth.workspaceId;
+  const campaigns = await Campaign.find({ workspaceId, name: { $in: names } }).select("_id workspaceId name provider trackingSource").lean();
+  if (campaigns.length !== names.length) throw new HttpError(404, "A selected campaign was deleted or is not accessible. Refresh and select again.");
+  const ordered = names.map(name => campaigns.find(campaign => campaign.name === name));
+  const counts = await CampaignRecipient.aggregate([
+    { $match: { workspaceId: ordered[0].workspaceId, campaignId: { $in: ordered.map(campaign => campaign._id) } } },
+    { $group: { _id: "$campaignId", total: { $sum: 1 } } },
+  ]);
+  const estimatedRows = 3 + ordered.length * 2 + ordered.length - 1 + ordered.reduce((sum,campaign) => sum + Math.max(1,counts.find(item => String(item._id) === String(campaign._id))?.total || 0),0);
+  if (estimatedRows > 1048576) throw new HttpError(400, "The selected reports exceed Excel's single-sheet row limit. Export fewer campaigns.");
+  const fs = require("fs/promises"), os = require("os"), path = require("path"), ExcelJS = require("exceljs");
+  const exportedAt = new Date(), directory = await fs.mkdtemp(path.join(os.tmpdir(), "trueblaster-bulk-export-"));
+  const file = path.join(directory, "reports.xlsx");
+  let workbook, complete = false, cancelled = false, fileError;
+  const onClose = () => { cancelled = true; };
+  res.on("close", onClose);
+  const check = () => { if (cancelled || res.destroyed) throw new Error("Export cancelled"); if (fileError) throw fileError; };
+  try {
+    workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: file, useStyles: true, useSharedStrings: false, zip: { zlib: { level: 3 } } });
+    workbook.stream.on("error", error => { fileError = error; });
+    workbook.creator = "TrueBlaster"; workbook.created = exportedAt;
+    const sheet = workbook.addWorksheet("Campaign reports", { views: [{ state: "frozen", ySplit: 3 }] });
+    const widths = [34,36,26,16,16,27,27,16,16,27,27,42,24,24,18,18,24,20,27,60];
+    sheet.columns = REPORT_FIELDS.map((key,index) => ({ key, width: widths[index], style: { alignment: { vertical: "top", wrapText: true } } }));
+    const title = sheet.addRow(["TrueBlaster campaign reports"]); title.font = { bold: true, size: 16 }; title.height = 25; title.commit();
+    sheet.addRow(["Exported at (UTC)", exportedAt.toISOString()]).commit(); sheet.addRow([]).commit();
+    let rowCount = 3;
+    const add = values => { if (++rowCount > 1048576) throw new HttpError(400, "The reports exceed Excel's row limit. Export fewer campaigns."); return sheet.addRow(values); };
+    for (let index = 0; index < ordered.length; index++) {
+      check();
+      const campaign = ordered[index], view = reportView(campaign);
+      if (!(await Campaign.exists({ _id: campaign._id, workspaceId }))) throw new HttpError(409, "A selected campaign was deleted during export. Refresh and try again.");
+      // Legacy provider reports need their template to classify historical clicks.
+      // Load it one campaign at a time instead of retaining every selected HTML document.
+      const source = campaign.provider === "sendgrid" && campaign.trackingSource !== "first_party"
+        ? await Campaign.findOne({ _id: campaign._id, workspaceId }).lean() : campaign;
+      if (!source) throw new HttpError(409, "A selected campaign was deleted during export. Refresh and try again.");
+      const records = campaignReportRecords(campaign, await details(source, view));
+      check();
+      const heading = add([campaign.name + " | " + (view === "all" ? "All recorded" : "Filtered estimates")]);
+      sheet.mergeCells(heading.number, 1, heading.number, REPORT_FIELDS.length);
+      heading.font = { bold: true, size: 13, color: { argb: "FF22332D" } }; heading.height = 30;
+      heading.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE9F1E2" } }; heading.commit();
+      const header = add(REPORT_FIELDS); header.font = { bold: true }; header.height = 30;
+      header.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F4EE" } }; header.commit();
+      if (!records.length) add(["No recipient records"]).commit();
+      for (let number = 0; number < records.length; number++) {
+        // Plain string cell values are never interpreted as Excel formulas.
+        const values = REPORT_FIELDS.map(field => records[number][field]);
+        const row = add(values); row.height = Math.min(120,Math.max(30,...values.map((value,column) => Math.ceil(String(value).length / widths[column]) * 15))); row.commit();
+        if (number % 250 === 0) { await new Promise(resolve => setImmediate(resolve)); check(); }
+      }
+      if (index < ordered.length - 1) add([]).commit();
+    }
+    if (await Campaign.countDocuments({ workspaceId, _id: { $in: ordered.map(campaign => campaign._id) } }) !== ordered.length)
+      throw new HttpError(409, "A selected campaign was deleted during export. Refresh and try again.");
+    check(); sheet.commit(); await workbook.commit(); complete = true; check();
+    res.set("Cache-Control", "no-store");
+    const name = "trueblaster_reports_" + exportedAt.toISOString().replace(/[^0-9TZ]/g, "") + ".xlsx";
+    await new Promise((resolve,reject) => res.download(file,name,error => error ? reject(error) : resolve()));
+  } catch (error) {
+    if (!res.destroyed) throw error;
+  } finally {
+    res.removeListener("close",onClose);
+    if (!complete && workbook) {
+      workbook.zip?.abort();
+      if (!workbook.stream.closed) await new Promise(resolve => { workbook.stream.once("close",resolve); workbook.stream.destroy(); });
+    }
+    const resolved = path.resolve(directory);
+    if (path.dirname(resolved) !== path.resolve(os.tmpdir()) || !path.basename(resolved).startsWith("trueblaster-bulk-export-")) throw new Error("Unexpected export cleanup path");
+    await fs.rm(resolved,{ recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
 async function exportCampaignCsv(req, res) {
   const campaign = await findCampaign(req.auth.workspaceId, req.query.emailId);
-  const rows = await details(campaign);
-  const safe = (value) =>
-    typeof value === "string" && /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
-  const fields = [
-    "Campaign",
-    "Recipient",
-    "Bounced",
-    "IP",
-    "City",
-    "Region",
-    "Country",
-    "Device",
-    "Browser",
-    "OS",
-    "TotalClick",
-    "TotalOpen",
-    "LastClick",
-    "CampaignID", "Organization", "ASN", "UserAgent", "TrafficType", "GeoStatus", "LastOpen", "ProcessedAt", "LocationAccuracy",
-    "Unsubscribed", "DeliveryStatus", "DeliveryReason", "SMTPStatus", "ProviderMessageId", "ClickedURL", "SpamComplaint",
-  ];
-  const records = rows.map((r) =>
-    Object.fromEntries(
-      Object.entries({
-        Campaign: campaign.name,
-        Recipient: r.recipient,
-        Bounced: r.bounceStatus,
-        IP: r.ip,
-        City: r.city,
-        Region: r.region,
-        Country: r.country,
-        Device: r.device,
-        Browser: r.browser,
-        OS: r.os,
-        TotalClick: r.totalClick,
-        TotalOpen: r.totalOpen,
-        LastClick: r.lastClick,
-        CampaignID: r.campaignId, Organization: r.organization, ASN: r.asn, UserAgent: r.userAgent,
-        TrafficType: r.trafficType, GeoStatus: r.geoStatus, LastOpen: r.lastOpen, ProcessedAt: r.processedAt, LocationAccuracy: "Approximate network location",
-        Unsubscribed: r.unsubscribe ? "Yes" : "No",
-        DeliveryStatus: r.deliveryStatus, DeliveryReason: r.deliveryReason, SMTPStatus: r.smtpStatus,
-        ProviderMessageId: r.providerMessageId, ClickedURL: r.clickedUrl, SpamComplaint: r.complaint ? "Yes" : "No",
-      }).map(([key, value]) => [key, safe(value)])
-    )
-  );
-  res
-    .type("text/csv")
-    .attachment(`${campaign.name.replace(/[^a-z0-9_-]/gi, "_")}_data.csv`)
-    .send(new Parser({ fields }).parse(records));
+  const rows = await details(campaign, reportView(campaign, req.query.view));
+  const safe = input => typeof input === "string" && /^[=+\-@\t\r\n]/.test(input) ? "'" + input : input;
+  const records = campaignReportRecords(campaign,rows).map(record => Object.fromEntries(Object.entries(record).map(([key,value]) => [key,safe(value)])));
+  res.type("text/csv").attachment(campaign.name.replace(/[^a-z0-9_-]/gi,"_") + "_data.csv").send(new Parser({ fields: REPORT_FIELDS }).parse(records));
 }
 
 // Validate and snapshot a new queued or scheduled campaign.
@@ -213,6 +394,13 @@ async function createCampaign(req) {
   await mongoose.connection.transaction(async (session) => {
     const list = await ContactList.findOne({ workspaceId, name: listName }).session(session);
     if (!list) throw new HttpError(404, "Contact list not found");
+    let templateId;
+    if (req.body.templateId) {
+      if (typeof req.body.templateId !== "string" || !/^[a-f\d]{24}$/i.test(req.body.templateId)) throw new HttpError(400, "Invalid email template");
+      const template = await require("../models/template.model").findOne({ _id: req.body.templateId, workspaceId }).select("_id").session(session);
+      if (!template) throw new HttpError(404, "Email template no longer exists. Select another template.");
+      templateId = template._id;
+    }
     const links = await ListMembership.find({ workspaceId, listId: list._id })
       .session(session)
       .lean();
@@ -233,6 +421,7 @@ async function createCampaign(req) {
           createdBy: req.auth.userId,
           name,
           subject,
+          templateId,
           html,
           css: String(req.body.style || ""),
           listId: list._id,
@@ -241,6 +430,7 @@ async function createCampaign(req) {
           testMode: require("../config/local-safety").testMode(),
           testRunId: require("../config/local-safety").testMode() ? process.env.SENDGRID_TEST_RUN_ID || "" : "",
           provider: "sendgrid",
+          trackingSource: "first_party",
           sendgridProject: process.env.SENDGRID_PROJECT_ID,
           senderName: process.env.FROM_NAME || "TrueBlaster",
           replyTo: normalizeEmail(process.env.REPLY_TO_EMAIL || senderEmail),
@@ -287,14 +477,15 @@ async function createCampaign(req) {
 
 // Aggregate campaign statistics and recipient delivery outcomes.
 // Derive dashboard totals from the stored recipients belonging to this campaign.
-async function summary(campaign) {
+async function summary(campaign, view = reportView(campaign)) {
   const scope = { workspaceId: campaign.workspaceId, campaignId: campaign._id };
+  const engagementMatch = engagementFilter(campaign, view);
   const [totalSent, hardBounceCount, softBounceCount, events, unsubscribed] = await Promise.all([
     CampaignRecipient.countDocuments({ ...scope, $or: [{ messageId: { $exists: true } }, { providerMessageId: { $exists: true } }, { sendAt: { $exists: true } }] }),
     CampaignRecipient.countDocuments({ ...scope, bounceStatus: "hard" }),
     CampaignRecipient.countDocuments({ ...scope, bounceStatus: "soft" }),
     CampaignEvent.aggregate([
-      { $match: { ...scope, type: { $in: ["open", "click"] } } },
+      { $match: { ...scope, ...engagementMatch } },
       { $group: { _id: { type: "$type", recipient: "$recipientId" }, count: { $sum: 1 } } },
       { $group: { _id: "$_id.type", unique: { $sum: 1 }, total: { $sum: "$count" } } },
     ]),
@@ -318,10 +509,12 @@ async function summary(campaign) {
   ]);
   const open = events.find((e) => e._id === "open") || {},
     click = events.find((e) => e._id === "click") || {};
+  const raw = await CampaignEvent.aggregate([{ $match: { ...scope, ...engagementFilter(campaign, "all") } }, { $group: { _id: "$type", total: { $sum: 1 } } }]);
+  const rawCount = type => raw.find(event => event._id === type)?.total || 0;
   const rate = (n) => (totalSent ? (n / totalSent) * 100 : 0);
   return {
     emailId: campaign.name,
-    subject: campaign.subject, senderName: campaign.senderName, senderEmail: campaign.senderEmail,
+    subject: campaign.subject, senderName: campaign.senderName, senderEmail: campaign.senderEmail, replyTo: campaign.replyTo,
     listName: campaign.listName, createdAt: campaign.createdAt,
     scheduleTime: campaign.scheduleTime, completedAt: campaign.completedAt,
     deliveryRate: rate(deliveredCount), unsubscribeRate: rate(unsubscribed),
@@ -329,7 +522,11 @@ async function summary(campaign) {
     campaignId: String(campaign._id), processedCount, permanentBlockCount, unclassifiedBounceCount,
     attemptedCount, acceptedCount: totalSent, deliveredCount, deferredCount, droppedCount,
     spamReportCount, blockedCount, everDeferredCount, everSoftBounceCount, machineOpenCount,
-    trackingNotice: "Opens can include privacy proxies and automated scans. A completed campaign means submissions finished, not that every message was delivered.",
+    trackingNotice: "Opens and button clicks are estimated engagement. A completed campaign means submissions finished, not that every message was delivered.",
+    trackingSource: campaign.trackingSource || (campaign.provider === "sendgrid" ? "sendgrid" : "legacy"),
+    reportView: view,
+    engagementMethod: view === "all" ? "recorded" : "estimated",
+    engagementAudit: { rawOpens: rawCount("open"), rawClicks: rawCount("click"), excludedOpens: rawCount("open") - (open.total || 0), excludedClicks: rawCount("click") - (click.total || 0) },
     uniqueOpens: open.unique || 0,
     totalOpens: open.total || 0,
     uniqueClicks: click.unique || 0,
@@ -346,21 +543,22 @@ async function summary(campaign) {
   };
 }
 
-async function details(campaign) {
+async function details(campaign, view = reportView(campaign)) {
   const scope = { workspaceId: campaign.workspaceId, campaignId: campaign._id };
+  const engagementMatch = engagementFilter(campaign, view);
   const [recipients, counts, clicks, engagements] = await Promise.all([
     CampaignRecipient.find(scope).sort({ _id: 1 }).lean(),
     CampaignEvent.aggregate([
-      { $match: { ...scope, type: { $in: ["open", "click"] } } },
+      { $match: { ...scope, ...engagementMatch } },
       { $group: { _id: { recipient: "$recipientId", type: "$type" }, count: { $sum: 1 }, lastAt: { $max: "$occurredAt" } } },
     ]),
     CampaignEvent.aggregate([
-      { $match: { ...scope, type: "click" } },
-      { $sort: { occurredAt: -1 } },
+      { $match: { ...scope, ...engagementMatch, type: "click" } },
+      { $sort: { occurredAt: -1, _id: -1 } },
       { $group: { _id: "$recipientId", last: { $first: "$$ROOT" } } },
     ]),
     CampaignEvent.aggregate([
-      { $match: { ...scope, type: { $in: ["open", "click"] } } },
+      { $match: { ...scope, ...engagementMatch } },
       { $sort: { occurredAt: -1, _id: -1 } },
       { $group: { _id: "$recipientId", last: { $first: "$$ROOT" } } },
     ]),
@@ -382,12 +580,13 @@ async function details(campaign) {
       emailId: campaign.name,
       recipient: r.email,
       campaignId: String(campaign._id),
-      ip: engagement.ip || "NA", city: engagement.city || "NA", region: engagement.region || "NA",
-      country: engagement.country || "NA", device: engagement.device || "NA",
-      browser: engagement.browser || "NA", os: engagement.os || "NA",
-      organization: engagement.organization || "NA", asn: engagement.asn || "NA",
-      userAgent: engagement.userAgent || "NA", trafficType: engagement.trafficType || "unknown",
-      geoStatus: engagement.geoStatus || "not_provided", approximateLocation: true,
+      // Contact identity/location comes only from the latest click in the selected view.
+      ip: click.ip || "NA", city: click.city || "NA", region: click.region || "NA",
+      country: click.country || "NA", device: click.device || "NA",
+      browser: click.browser || "NA", os: click.os || "NA",
+      organization: click.organization || "NA", asn: click.asn || "NA",
+      userAgent: click.userAgent || "NA", trafficType: click.trafficType || "unknown",
+      geoStatus: click.geoStatus || "not_provided", approximateLocation: true,
       lastEngagementAt: engagement.occurredAt || "NA", lastOpen: counts.openAt || "NA",
       processedAt: r.processedAt || "NA", lastDeliveryEventAt: r.lastDeliveryEventAt || "NA",
       totalOpen: counts.open || 0,
@@ -417,4 +616,6 @@ async function progress(campaign) {
   return { sent, processed, total: campaign.totalRecipients, status: campaign.status };
 }
 
-module.exports = handlers({ sendCampaign, listCampaignIds, listContactLists, getCampaignAnalytics, getCampaignDetails, getCampaignProgress, markBounce, exportCampaignCsv });
+module.exports = handlers({ exportBulkReport, duplicateCampaign, deleteCampaign, sendCampaign, listCampaignIds, listContactLists, getCampaignAnalytics, getCampaignDetails, getCampaignProgress, markBounce, exportCampaignCsv });
+
+module.exports.closeAnalyticsStreams = closeAnalyticsStreams;

@@ -68,7 +68,10 @@ axios.interceptors.response.use(
 export async function authFetch(url, options = {}) {
   const headers = new Headers(options.headers);
   const token = localStorage.getItem("authToken");
-  if (token && targetsBackend(url)) headers.set("Authorization", `Bearer ${token}`);
+  if (targetsBackend(url)) {
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    headers.set("ngrok-skip-browser-warning", "true");
+  }
   const response = await fetch(url, { ...options, headers });
   if (response.status === 401 && targetsBackend(url)) expired(token);
   return response;

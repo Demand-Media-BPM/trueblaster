@@ -18,6 +18,10 @@ test("every starter includes editable email content and an unsubscribe placehold
   for (const starter of STARTER_TEMPLATES) {
     expect(starter.html).toContain("{{unsubscribeUrl}}");
     expect(starter.html).toContain("data-email-content");
+    const document = new DOMParser().parseFromString(starter.html, "text/html");
+    expect(document.querySelectorAll('a[data-tb-button="true"]')).toHaveLength(1);
+    expect(document.querySelector('a[data-tb-button="true"]').getAttribute("href")).toBe("https://example.com");
+    expect(document.querySelector('a[data-tb-unsubscribe="true"]').getAttribute("href")).toBe("{{unsubscribeUrl}}");
     expect(starter.css).toContain("max-width: 600px");
   }
 });

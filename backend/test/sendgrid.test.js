@@ -61,7 +61,7 @@ after(async () => {
 
 async function fixture() {
   const campaign = await Campaign.create({ workspaceId: workspace._id, createdBy: user._id,
-    testMode: true, testRunId: process.env.SENDGRID_TEST_RUN_ID, name: crypto.randomUUID(), subject: "Test", html: '<p>Hello {{firstName}}</p><a href="https://example.com">Read more</a>',
+    testMode: true, testRunId: process.env.SENDGRID_TEST_RUN_ID, name: crypto.randomUUID(), subject: "Test", html: '<p>Hello {{firstName}}</p><a data-tb-button="true" href="https://example.com/product">Read more</a>',
     listId: new mongoose.Types.ObjectId(), listName: "test", senderEmail: "sender@example.com",
     provider: "sendgrid", sendgridProject: process.env.SENDGRID_PROJECT_ID, senderName: "Test Sender",
     companyName: "Test Organization", postalAddress: "123 Fixture Road, Sample City, 12345", scheduleTime: new Date(), totalRecipients: 1 });
@@ -72,7 +72,7 @@ async function fixture() {
   return { campaign, recipient };
 }
 function eventFor(f, event, extra = {}) {
-  return { email: f.recipient.email, timestamp: Math.floor(Date.now() / 1000), event,
+  return { useragent: "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36", email: f.recipient.email, timestamp: Math.floor(Date.now() / 1000), event,
     sg_event_id: crypto.randomUUID(), sg_message_id: "provider.message.filter-suffix",
     tb_project: process.env.SENDGRID_PROJECT_ID, tb_message_kind: "campaign",
     tb_workspace_id: String(f.campaign.workspaceId), tb_campaign_id: String(f.campaign._id),
@@ -162,17 +162,18 @@ test("batches/retries/concurrent duplicates store one event and accurate unique/
   const f = await fixture();
   const delivered = eventFor(f, "delivered", { response: "250 OK" });
   const open = eventFor(f, "open", { sg_machine_open: true });
-  const click = eventFor(f, "click", { url: "https://example.com/product", ip: "192.0.2.1", useragent: "Mozilla/5.0" });
-  const events = [eventFor(f, "processed"), delivered, open, eventFor(f, "open"), click, eventFor(f, "click")];
+  const click = eventFor(f, "click", { url: "https://example.com/product", ip: "192.0.2.1", useragent: "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36" });
+  const events = [eventFor(f, "processed"), delivered, open, eventFor(f, "open"), click, eventFor(f, "click", { url: "https://example.com/product" })];
   assert.equal((await post(events)).data.processed, 6);
   assert.equal((await post(events)).data.duplicate, 6);
   await Promise.all([webhook.applyEvent(open), webhook.applyEvent(open)]);
   assert.equal(await Event.countDocuments({ campaignId: f.campaign._id }), 6);
   const summary = await stats(f);
   assert.equal(summary.totalSent, 1); assert.equal(summary.deliveredCount, 1);
-  assert.equal(summary.uniqueOpens, 1); assert.equal(summary.totalOpens, 2);
+  assert.equal(summary.uniqueOpens, 1); assert.equal(summary.totalOpens, 1);
   assert.equal(summary.uniqueClicks, 1); assert.equal(summary.totalClicks, 2);
   assert.equal(summary.machineOpenCount, 1);
+  assert.equal(summary.engagementAudit.rawOpens, 2);assert.equal(summary.engagementAudit.excludedOpens, 1);
   const details = await stats(f, "details");
   assert.equal(details[0].clickedUrl, "https://example.com/product");
   assert.equal(details[0].providerMessageId, delivered.sg_message_id);
@@ -343,11 +344,12 @@ test("preview mail cannot bypass workspace unsubscribes, complaints or hard-boun
     const f = await fixture();
     await Suppression.create({ workspaceId: workspace._id, email: f.recipient.email, reason });
     const token = sign({ userId: String(user._id), workspaceId: String(workspace._id), version: user.tokenVersion }, "auth", 60);
+    const testUser = await require("../src/models/testRecipient.model").findOneAndUpdate({workspaceId:workspace._id,email:f.recipient.email},{$set:{firstName:"Test",lastName:"Recipient"}},{upsert:true,new:true});
     const response = await fetch(base + "/api/campaign/send-test-mail", { method: "POST",
       headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-      body: JSON.stringify({ receiver: f.recipient.email, subject: "Preview", body: "Test" }) });
-    assert.equal(response.status, 400);
-    assert.equal((await response.json()).error, "Recipient is suppressed in this workspace");
+      body: JSON.stringify({ testRecipientIds: [String(testUser._id)], subject: "Preview", body: "Test" }) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).results[0].status, "suppressed");
   }
 });
 
@@ -434,4 +436,58 @@ test("permanent message blocks stay separate from invalid-recipient hard bounces
   const hard = await fixture();
   await webhook.applyEvent(eventFor(hard,"bounce",{type:"blocked",status:"5.1.1",reason:"Unknown recipient"}));
   assert.equal(await Suppression.countDocuments({email:hard.recipient.email,reason:"hard_bounce"}),1);
+});
+
+test("estimated engagement filters machines, unknown agents and non-button clicks consistently", async () => {
+  const f=await fixture();
+  const browser='Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36';
+  const start=Math.floor(Date.now()/1000);let offset=0;
+  const event=(type,extra={})=>eventFor(f,type,{useragent:browser,timestamp:start+(offset+=5),...extra});
+  const events=[event('delivered'),event('open'),event('open'),
+    event('open',{sg_machine_open:true}),event('open',{useragent:'Proofpoint scanner'}),
+    event('open',{useragent:''}),event('open',{useragent:'GoogleImageProxy'}),
+    event('click',{url:'https://example.com/product'}),event('click',{url:'https://example.com/product'}),
+    event('click',{url:'https://example.com/article'}),event('click',{url:mail.trackingUrl(f.campaign,f.recipient,'unsubscribe')}),
+    event('click',{url:'https://example.com/product',useragent:'HeadlessChrome/120.0'})];
+  assert.equal((await post(events)).data.processed,events.length);
+  assert.equal((await post(events)).data.duplicate,events.length);
+  const summary=await stats(f), rows=await stats(f,'details');
+  assert.equal(summary.totalOpens,2);assert.equal(summary.uniqueOpens,1);
+  assert.equal(summary.totalClicks,2);assert.equal(summary.uniqueClicks,1);
+  assert.deepEqual(summary.engagementAudit,{rawOpens:6,rawClicks:5,excludedOpens:4,excludedClicks:3});
+  assert.equal(rows[0].totalOpen,2);assert.equal(rows[0].totalClick,2);
+  assert.equal(rows[0].userAgent,browser);assert.equal(rows[0].clickedUrl,'https://example.com/product');
+  assert.equal(await Event.countDocuments({campaignId:f.campaign._id}),events.length);
+  const unknown=await Event.findOne({campaignId:f.campaign._id,engagementReason:'insufficient_browser_evidence'});
+  assert.equal(unknown.engagementStatus,'uncertain');
+});
+
+test("rapid multi-link visits are uncertain but repeat clicks on the same link still count", async () => {
+  const f=await fixture();
+  f.campaign.html=['one','two','three'].map(name=>'<a data-tb-button="true" href="https://example.com/'+name+'">'+name+'</a>').join('');
+  await f.campaign.save();
+  const timestamp=Math.floor(Date.now()/1000);
+  const burst=['one','two','three'].map(name=>eventFor(f,'click',{timestamp,url:'https://example.com/'+name}));
+  await post(burst);
+  assert.equal((await stats(f)).totalClicks,0);
+  assert.equal(await Event.countDocuments({campaignId:f.campaign._id,engagementReason:'rapid_multi_link_activity'}),3);
+  const repeat=[1,2].map(()=>eventFor(f,'click',{timestamp:timestamp+10,url:'https://example.com/one'}));
+  await post(repeat);await post(repeat);
+  assert.equal((await stats(f)).totalClicks,2);
+  assert.equal((await stats(f,'details'))[0].totalClick,2);
+});
+
+test("historical event filtering is read-only and agrees with current recipient totals", async () => {
+  const f=await fixture();const browser='Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36';
+  const scope={workspaceId:f.campaign.workspaceId,campaignId:f.campaign._id,recipientId:f.recipient._id};
+  await Event.insertMany([
+    {...scope,type:'open',userAgent:browser}, {...scope,type:'open',userAgent:browser,machineOpen:true},
+    {...scope,type:'click',url:'https://example.com/product',userAgent:browser},
+    {...scope,type:'click',url:'https://example.com/ordinary',userAgent:browser},
+  ]);
+  const before=JSON.stringify(await Event.find(scope).lean());
+  const summary=await stats(f), rows=await stats(f,'details');
+  assert.equal(summary.totalOpens,1);assert.equal(summary.totalClicks,1);
+  assert.equal(rows[0].totalOpen,1);assert.equal(rows[0].totalClick,1);
+  assert.equal(JSON.stringify(await Event.find(scope).lean()),before);
 });

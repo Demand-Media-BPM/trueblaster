@@ -5,16 +5,17 @@
   "dependencies": {
     "@aws-sdk/client-ses": "^3.774.0",
     "axios": "^1.8.4",
+    "cheerio": "1.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
+    "exceljs": "4.4.0",
     "express": "^4.21.2",
     "json2csv": "^6.0.0-alpha.2",
     "juice": "^11.0.1",
     "mongoose": "^8.12.1",
     "multer": "^2.4.0",
     "ua-parser-js": "^2.0.4",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
-    "cheerio": "1.0.0"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "scripts": {
     "start": "node server.js",

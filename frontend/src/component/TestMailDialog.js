@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from "react";
+import TestRecipientPicker from "./TestRecipientPicker";
+import TestSendResults, { remainingTestUsers } from "./TestSendResults";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Dialog,
   DialogTitle,
@@ -16,20 +18,22 @@ export default function TestMailDialog({ open, onClose }) {
   const [sender, setSender] = useState("");
   const [ready, setReady] = useState(false);
   const [checking, setChecking] = useState(true);
-  const [receiver, setReceiver] = useState("");
+  const [recipients, setRecipients] = useState([]);
+  const sendBusy = useRef(false);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [style, setStyle] = useState("");
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
-  const [success, setSuccess] = useState(false);
+  const [results, setResults] = useState([]);
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     setChecking(true);
     setReady(false);
     setError("");
-    setSuccess(false);
+    setResults([]);
+    setRecipients([]);
     setBody("");
     setStyle("");
     axios
@@ -48,24 +52,28 @@ export default function TestMailDialog({ open, onClose }) {
   }, [open]);
   // The backend selects the workspace sender; the form supplies the test recipient and content.
   const send = async () => {
-    if (!receiver.trim() || !subject.trim() || !body) {
-      setError("Enter a receiver, subject, and email template.");
+    if (sendBusy.current) return;
+    if (!recipients.length || !subject.trim() || !body) {
+      setError("Select saved test users, a subject, and an email template.");
       return;
     }
+    sendBusy.current = true;
     setSending(true);
     setError("");
-    setSuccess(false);
+    setResults([]);
     try {
-      await axios.post(API_URL + "/api/campaign/send-test-mail", {
-        receiver: receiver.trim(),
+      const { data } = await axios.post(API_URL + "/api/campaign/send-test-mail", {
+        testRecipientIds: recipients.map(user => user._id),
         subject,
         body,
         style,
       });
-      setSuccess(true);
+      setResults(data.results);
+      setRecipients(remainingTestUsers(recipients, data.results));
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(err.response ? getErrorMessage(err) : "Test send status could not be confirmed. Check recipient inboxes before retrying.");
     } finally {
+      sendBusy.current = false;
       setSending(false);
     }
   };
@@ -77,7 +85,7 @@ export default function TestMailDialog({ open, onClose }) {
         {!checking && !ready && !error && (
           <Alert severity="info">Email sending is not configured for this workspace.</Alert>
         )}
-        {success && <Alert severity="success">Test email sent.</Alert>}
+        <TestSendResults results={results} />
         <TextField
           label="Sender email"
           value={sender}
@@ -86,16 +94,7 @@ export default function TestMailDialog({ open, onClose }) {
           InputProps={{ readOnly: true }}
           helperText="Uses your workspace sender."
         />
-        <TextField
-          label="Receiver email"
-          helperText="Send a preview to any valid email address."
-          type="email"
-          value={receiver}
-          onChange={(e) => setReceiver(e.target.value)}
-          disabled={sending}
-          fullWidth
-          margin="normal"
-        />
+        <TestRecipientPicker open={open} value={recipients} onChange={setRecipients} disabled={sending} />
         <TextField
           label="Subject"
           value={subject}
@@ -116,7 +115,7 @@ export default function TestMailDialog({ open, onClose }) {
         <Button onClick={onClose} disabled={sending}>
           Close
         </Button>
-        <Button onClick={send} variant="contained" disabled={checking || !ready || sending}>
+        <Button onClick={send} variant="contained" disabled={checking || !ready || sending || !recipients.length}>
           {sending ? "Sending..." : "Send Test"}
         </Button>
       </DialogActions>

@@ -72,7 +72,7 @@ export function blockDefinition(kind = "text", content) {
   const defaults = {
     heading: { type: "text", tagName: "h2", style: { "font-size": "26px", margin: "0 0 16px", "line-height": "1.3" }, components: "Your heading" },
     text: { type: "text", tagName: "p", style: { "font-size": "16px", "line-height": "1.7", margin: "0 0 16px" }, components: "Add your text here." },
-    button: { type: "link", tagName: "a", attributes: { href: "https://example.com", target: "_blank" }, style: { display: "inline-block", padding: "14px 24px", "background-color": "#24342e", color: "#ffffff", "text-decoration": "none", "border-radius": "5px", "font-family": "Arial, sans-serif", "font-size": "16px" }, components: "Button" },
+    button: { type: "link", tagName: "a", attributes: { href: "https://example.com", target: "_blank", "data-tb-button": "true" }, style: { display: "inline-block", padding: "14px 24px", "background-color": "#24342e", color: "#ffffff", "text-decoration": "none", "border-radius": "5px", "font-family": "Arial, sans-serif", "font-size": "16px" }, components: "Button" },
     image: { type: "image", attributes: { alt: "" }, style: { "max-width": "100%", height: "auto", display: "inline-block" } },
     divider: { tagName: "hr", style: { border: "0", "border-top": "1px solid #dce4d6", margin: "16px 0" } },
     spacer: { tagName: "span", style: { "font-size": "1px", "line-height": "24px" }, components: "&nbsp;" },

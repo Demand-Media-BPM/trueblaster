@@ -1,3 +1,5 @@
+First-party tracking update (2 December 2026): new campaigns use the existing backend pixel/redirect routes and live analytics stream. See [the implementation report and manual testing checklist](SENDGRID.md#first-party-tracking-implementation-report--2-december-2026). No new environment variables are required.
+
 # TrueBlaster backend
 
 20 November: shared Atlas `trueblaster` is explicitly enabled locally with `ALLOW_PRODUCTION_DATABASE_LOCAL=true` in development. The worker stays off and local startup skips automatic index creation and metadata cleanup. Local UI changes affect the production database.
@@ -94,3 +96,27 @@ PUT /api/preview/:id accepts optional name along with html/css and saves them at
 POST /api/preview/images accepts one authenticated multipart file (field: file), up to 5 MB. The controller detects PNG/JPEG/GIF/WebP signatures and stores accepted images with generated UUID filenames under uploads/template-images. SVG and non-image files are rejected. GET /api/template-images/:filename serves those public email assets without authentication, with a fixed image content type, nosniff, and immutable caching. URLs use PUBLIC_API_URL.
 
 Image bytes live on disk, not MongoDB. Persist and back up uploads/template-images alongside the database when deploying. Template deletion does not delete images because other templates and already-sent messages can reference them. Image URLs are public and should not contain confidential content.
+
+## Workspace test recipients
+
+Authenticated campaign routes: GET/POST /api/campaign/test-recipients and PUT/DELETE /api/campaign/test-recipients/:id. Each record in test_recipients stores workspaceId, firstName, lastName, normalized email, createdAt and updatedAt. A compound workspaceId/email unique index is declared. Mutations also serialize with workspaces.testListRevision in a transaction, enforcing duplicate protection and the 20-user cap even where automatic index creation is disabled. No environment settings or account migration is needed.
+
+POST /api/campaign/send-test-mail requires testRecipientIds (1 to 20 distinct IDs belonging to the caller's workspace). Supply emailId for a saved campaign, or subject/body/style for a template test. The backend loads current test-user names for separate personalized messages; it ignores the contact selected for on-screen preview when sending. Arbitrary receiver addresses are no longer supported. All users/rendering/configuration are checked before provider calls, suppressions are respected, and results report each recipient as accepted, failed, suppressed or unknown. Provider acceptance does not guarantee delivery. An unknown result must be checked before retrying. No recipients/events are added to campaign reports.
+
+## Campaign duplication and permanent deletion
+
+GET /api/campaign/duplicate-campaign?emailId=NAME returns a read-only workspace-scoped draft: unique suggested _copy/_copy_2 name, subject, exact HTML/CSS, destination override and existing list name. It creates no database records. A deleted original list produces an empty selection and warning. Submit through the ordinary campaign creation endpoint for fresh recipients, suppressions and tracking.
+
+DELETE /api/campaign/campaign accepts {emailId}. Within a transaction it removes the campaign, campaign_recipients and campaign_events. Running/needs_review campaigns, active leases and sending/unknown recipients block deletion. The delete competes with the worker claim on the same campaign document. Public tracking writes also touch eventRevision transactionally, preventing late requests from recreating removed analytics.
+
+Minimal campaign_link_routes remain only for recipients with send evidence. These contain recipient/campaign/workspace identifiers, email, project/attempt/tracking version information and the legacy redirect destination. They contain no campaign content, contact names, IP/device metadata or analytics. They keep old unsubscribe links functional and signed clicks redirecting without recording activity after deletion. Existing contacts, lists, templates and suppression records are preserved. No new environment configuration is required.
+
+Campaign CSV exports contain exactly 20 columns: Campaign, Email, Delivery status, Bounced, Unsubscribed, Send At, Last activity, Open count, Click count, Last Open, Last Click, IP, City, Region, Country, Device, Browser, OS, ProcessedAt and ClickedURL. Missing values use NA, zero counts stay zero, and statuses match the contact-detail labels. Timestamps are ISO 8601 UTC for consistent sharing. The export continues to use the selected analytics view and authenticated workspace scope, with spreadsheet formula protection.
+
+## Bulk report workbook
+
+POST /api/campaign/bulk-report accepts {emailIds:[campaignName,...]} with 1 to 500 distinct names in the requested order. All selected campaigns are validated against the authenticated workspace before generation and checked again before download. The controller shares its 20-column formatter with the single-campaign CSV endpoint. It generates one styled ExcelJS worksheet, with repeated headers, one blank separator row, explicit empty-campaign sections and a UTC exported-at timestamp. Plain strings are written as string cells, never formulas.
+
+ExcelJS 4.4.0 is a backend dependency; run npm install (or npm ci with the lockfile) after updating this checkout. No environment variables are added. Workbooks stream to a uniquely owned system temporary directory rather than accumulating all campaign rows in memory. The completed file is sent only after generation succeeds; temporary files are removed after completion, errors or disconnects. Both estimated and actual worksheet row counts are checked against Excel's single-sheet limit. The endpoint does not mutate campaign data or send email. Existing CSV exports remain available.
+
+Large exports can take time before response headers are sent; production reverse-proxy timeouts must allow the expected generation time. Keep disk space available in the system temporary directory.

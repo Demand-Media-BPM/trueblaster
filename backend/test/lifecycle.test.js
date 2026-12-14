@@ -23,7 +23,7 @@ const mail=require("../src/controller/mail.controller");
 const {anonymizeTrackingMetadata}=require("../src/controller/tracking.controller");
 let replica,server,base,token,workspaceId,campaign,recipient,templateId,geoCalls=0;
 const originalGet=axios.get,originalPost=axios.post;
-const html='\n<!doctype html><html><head><style>.greeting{color:teal}</style></head><body><h1 class="greeting">Hello {{firstName}}</h1><a href="https://example.com/product">Product</a></body></html>\n';
+const html='\n<!doctype html><html><head><style>.greeting{color:teal}</style></head><body><h1 class="greeting">Hello {{firstName}}</h1><a data-tb-button="true" href="https://example.com/product">Product</a></body></html>\n';
 const css='.greeting{font-size:24px}';
 before(async()=>{
   axios.get=async url=>{assert(url.startsWith("https://ipinfo.io/"));geoCalls++;return {data:{country:"US",region:"Fixture region",city:"Fixture city",org:"AS123 Fixture ISP"}};};
@@ -52,6 +52,8 @@ test("CSV import validates and deduplicates, template upload preserves exact HTM
 test("campaign snapshots local test markers and worker sends intended personalized copies once",async()=>{
   const result=await request("/api/campaign/send-campaign",{method:"POST",body:{emailId:"Lifecycle",subject:"Fixture subject",body:html,style:css,listName:"Fixture list"}});
   assert.equal(result.status,200);campaign=await Campaign.findById(result.body.campaignId);assert.equal(campaign.testMode,true);assert.equal(campaign.testRunId,"lifecycle-fixtures");
+  // Keep this compatibility fixture on provider tracking; first-party flows have their own integration suite.
+  campaign.trackingSource="sendgrid";
   campaign.status="running";campaign.leaseOwner="fixture-worker";campaign.leaseUntil=new Date(Date.now()+120000);await campaign.save();
   const outgoing=[];
   const send=async(c,r)=>mail.sendEmail(c,r,false,{post:async(url,body)=>{assert.equal(url,"https://api.sendgrid.com/v3/mail/send");outgoing.push(body);return {status:202,headers:{"x-message-id":"fixture-accepted-"+r._id}};}});
@@ -67,13 +69,16 @@ test("signed real-shape event batches drive unique metrics, metadata and detaile
   assert.equal((await webhook(events)).body.processed,8);assert.equal((await webhook(events)).body.duplicate,8);assert.equal(geoCalls,1);
   const summary=(await request("/api/campaign/campaign-analytics?emailId=Lifecycle")).body;
   assert.equal(summary.processedCount,1);assert.equal(summary.deliveredCount,1);assert.equal(summary.deliveryRate,50);assert.equal(summary.unsubscribeRate,0);assert.equal(summary.totalOpens,5);assert.equal(summary.uniqueOpens,1);assert.equal(summary.uniqueClicks,1);
+  assert.equal(summary.html,undefined);
+  const preview=(await request("/api/campaign/campaign-analytics?emailId=Lifecycle&includeContent=true")).body;
+  assert.equal(preview.html,html);assert.equal(preview.css,css);assert.equal(preview.replyTo,"replies@example.com");
   const details=(await request("/api/campaign/campaign-details?emailId=Lifecycle")).body.find(r=>r.recipient==="one@example.com");
   assert.equal(details.organization,"AS123 Fixture ISP");assert.equal(details.asn,"AS123");assert.equal(details.city,"Fixture city");assert.equal(details.device,"desktop");assert.equal(details.browser,"Chrome");assert.equal(details.userAgent,ua);assert.equal(details.clickedUrl,"https://example.com/product");assert.notEqual(details.lastOpen,"NA");
 });
 test("confirmation and one-click unsubscribe persist and suppress a later campaign",async()=>{
   const url=new URL(mail.trackingUrl(campaign,recipient,"unsubscribe"));const endpoint=url.pathname+url.search;
   assert.equal((await request(endpoint)).status,200);assert.equal(await Suppression.countDocuments({workspaceId,email:recipient.email}),0);
-  const response=await fetch(base+endpoint,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"List-Unsubscribe=One-Click"});assert.equal(response.status,200);
+  const response=await fetch(base+endpoint,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded",Origin:"null"},body:"List-Unsubscribe=One-Click"});assert.equal(response.status,200);assert.equal(response.headers.get("access-control-allow-origin"),null);
   assert.equal(await Suppression.countDocuments({workspaceId,email:recipient.email,reason:"unsubscribed"}),1);
   const next=await request("/api/campaign/send-campaign",{method:"POST",body:{emailId:"After opt-out",subject:"Fixture",body:html,style:css,listName:"Fixture list"}});assert.equal(next.status,200);
   assert.equal((await Recipient.findOne({campaignId:next.body.campaignId,email:recipient.email})).status,"skipped");
@@ -109,7 +114,7 @@ test("actual worker claim is fenced to the current project and controlled test r
   } finally {await stop();Campaign.findOneAndUpdate=original;}
 });
 
-test("manual preview accepts an outside-allowlist receiver even with no campaign allowlist",async()=>{
+test("manual preview uses saved test users independently of the campaign environment allowlist",async()=>{
   const allowlist=process.env.SENDGRID_TEST_RECIPIENT_ALLOWLIST;
   const previousPost=axios.post;const messages=[];
   try {
@@ -118,7 +123,8 @@ test("manual preview accepts an outside-allowlist receiver even with no campaign
     const readiness=await request("/me");
     assert.equal(readiness.body.workspace.mailConfigured,true);
     assert.equal(readiness.body.workspace.campaignConfigured,false);
-    const response=await request("/api/campaign/send-test-mail",{method:"POST",body:{receiver:"preview.viewer@example.net",subject:"Preview fixture",body:html,style:css}});
+    const testUser=await require("../src/models/testRecipient.model").create({workspaceId,firstName:"Preview",lastName:"Viewer",email:"preview.viewer@example.net"});
+    const response=await request("/api/campaign/send-test-mail",{method:"POST",body:{testRecipientIds:[String(testUser._id)],subject:"Preview fixture",body:html,style:css}});
     assert.equal(response.status,200);assert.equal(messages.length,1);
     assert.equal(messages[0].personalizations[0].to[0].email,"preview.viewer@example.net");
     assert.equal(messages[0].personalizations[0].custom_args.tb_message_kind,"test");

@@ -1,12 +1,24 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import { Alert, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Menu, MenuItem, TextField } from "@mui/material";
 import { MoreHorizontal, PanelsTopLeft, Plus, Search, Upload, X } from "lucide-react";
 import PageHeader from "../component/PageHeader";
-import TemplateEditor from "../component/TemplateEditor";
+
 import { API_URL, getErrorMessage } from "../utilities/api";
 import { previewDocument, STARTER_TEMPLATES, readHtmlTemplate } from "../utilities/templateContent";
 import "../styling/TemplateEditor.css";
+
+// Download GrapesJS and the editor only when a template is opened.
+const TemplateEditor = lazy(() => import("../component/TemplateEditor"));
+
+class EditorLoadBoundary extends React.Component {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (this.state.failed) return <Dialog open fullWidth onClose={this.props.onClose}><DialogTitle>Unable to open editor</DialogTitle><DialogContent><Alert severity="error">The editor could not load. Check your connection and reload this page before trying again.</Alert></DialogContent><DialogActions><Button onClick={this.props.onClose}>Close</Button></DialogActions></Dialog>;
+    return this.props.children;
+  }
+}
 
 export default function MailPreview() {
   const [templates, setTemplates] = useState([]);
@@ -134,7 +146,7 @@ export default function MailPreview() {
         </form>
       </Dialog>
 
-      {editing && <TemplateEditor key={editing._id || "new-template"} template={editing} onClose={closeEditor} onSaved={saved} />}
+      {editing && <EditorLoadBoundary onClose={closeEditor}><Suspense fallback={<Dialog open fullWidth onClose={closeEditor}><DialogTitle>Loading email editor</DialogTitle><DialogContent><CircularProgress aria-label="Loading email editor" /></DialogContent><DialogActions><Button onClick={closeEditor}>Cancel</Button></DialogActions></Dialog>}><TemplateEditor key={editing._id || "new-template"} template={editing} onClose={closeEditor} onSaved={saved} /></Suspense></EditorLoadBoundary>}
     </div>
   );
 }

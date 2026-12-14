@@ -111,26 +111,43 @@ async function resolveTracking(token, action) {
     if (
       data.action !== action ||
       ![data.workspaceId, data.campaignId, data.recipientId].every((id) =>
-        mongoose.isValidObjectId(id)
+        typeof id === "string" && /^[a-f0-9]{24}$/i.test(id)
       )
     )
       throw new Error();
   } catch {
     throw new HttpError(400, "Invalid tracking link");
   }
-  const recipient = await CampaignRecipient.findOne({
+  let recipient = await CampaignRecipient.findOne({
     _id: data.recipientId,
     workspaceId: data.workspaceId,
     campaignId: data.campaignId,
   });
-  const campaign =
+  let campaign =
     recipient && (await Campaign.findOne({ _id: data.campaignId, workspaceId: data.workspaceId }));
-  if (!recipient || !campaign) throw new HttpError(404, "Tracking link not found");
-  return { recipient, campaign };
+  if (!recipient || !campaign) {
+    const route = await require("../models/campaignLink.model").findOne({ _id: data.recipientId, workspaceId: data.workspaceId, campaignId: data.campaignId }).lean();
+    if (!route) throw new HttpError(404, "Tracking link not found");
+    recipient = { _id: route._id, email: route.email, sendAttemptId: route.sendAttemptId };
+    campaign = { _id: route.campaignId, workspaceId: route.workspaceId, name: "Deleted campaign", deleted: true,
+      trackingSource: route.trackingSource, sendgridProject: route.sendgridProject, redirectUrl: route.redirectUrl };
+  }
+  if (campaign.trackingSource === "first_party" && action !== "unsubscribe") {
+    if (campaign.sendgridProject !== process.env.SENDGRID_PROJECT_ID) throw new HttpError(404, "Tracking link not found for this project");
+    if (data.version !== 2 || data.trackingSource !== "first_party" || !data.sendAttemptId || data.sendAttemptId !== recipient.sendAttemptId)
+      throw new HttpError(400, "Tracking link does not match this send attempt");
+    if (action === "click") {
+      let url;
+      try { url = new URL(data.destination); } catch { throw new HttpError(400, "Invalid click destination"); }
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !/^\d+$/.test(data.linkId || ""))
+        throw new HttpError(400, "Invalid click destination");
+    }
+  }
+  return { recipient, campaign, data };
 }
 
 async function recordTracking(req, action) {
-  const { recipient, campaign } = await resolveTracking(req.query.token, action);
+  const { recipient, campaign, data } = await resolveTracking(req.query.token, action);
   const scope = {
     workspaceId: campaign.workspaceId,
     campaignId: campaign._id,
@@ -139,6 +156,7 @@ async function recordTracking(req, action) {
   const type = action === "pixel" ? "open" : action;
   if (type === "unsubscribe") {
     await mongoose.connection.transaction(async (session) => {
+      const active = await Campaign.updateOne({ _id: campaign._id, workspaceId: campaign.workspaceId }, { $inc: { eventRevision: 1 } }, { session });
       await Suppression.updateOne(
         { workspaceId: campaign.workspaceId, email: recipient.email, reason: "unsubscribed" },
         {
@@ -155,6 +173,7 @@ async function recordTracking(req, action) {
         },
         { upsert: true, session }
       );
+      if (!active.matchedCount) return;
       await CampaignRecipient.updateOne(
         { _id: recipient._id, workspaceId: campaign.workspaceId, campaignId: campaign._id },
         { $set: { unsubscribe: true } },
@@ -168,12 +187,17 @@ async function recordTracking(req, action) {
     });
     return { campaign, recipient };
   }
+  if (campaign.deleted) return { campaign, recipient, destination: data.destination };
+  if (campaign.trackingSource === "first_party") return recordFirstPartyRequest(req, campaign, recipient, data);
   if (campaign.provider === "sendgrid") return { campaign, recipient };
   const userAgent = req.get("user-agent") || "";
   if (/bot|crawler|preview|headless/i.test(userAgent)) return { campaign, recipient };
   const metadata = await engagementMetadata({ ip: req.ip, useragent: userAgent, timestamp: Date.now() / 1000 });
   // One tracked request per recipient/action per five-second window limits scanner refresh duplicates.
   const dedupeKey = `${type}:${recipient._id}:${Math.floor(Date.now() / 5000)}`;
+  await mongoose.connection.transaction(async session => {
+    const active = await Campaign.updateOne({ _id: campaign._id, workspaceId: campaign.workspaceId }, { $inc: { eventRevision: 1 } }, { session });
+    if (!active.matchedCount) return;
   await CampaignEvent.updateOne(
     { workspaceId: campaign.workspaceId, dedupeKey },
     {
@@ -184,23 +208,92 @@ async function recordTracking(req, action) {
         ...metadata,
       },
     },
-    { upsert: true }
+    { upsert: true, session }
   );
+  });
   return { campaign, recipient };
+}
+
+// Persist each observed request before replying; enrichment is leased from these same events.
+async function recordFirstPartyRequest(req, campaign, recipient, data) {
+  const crypto = require("crypto");
+  const action = data.action, occurredAt = new Date();
+  const scope = { workspaceId: campaign.workspaceId, campaignId: campaign._id, recipientId: recipient._id };
+  const userAgent = req.get("user-agent") || "";
+  const ip = isIP(String(req.ip || "").replace(/^::ffff:/i, "")) ? String(req.ip).replace(/^::ffff:/i, "") : "";
+  const metadata = { ip, ...parseAgent(userAgent), geoStatus: "pending" };
+  const event = { event: action === "pixel" ? "open" : "click", useragent: userAgent, url: data.destination };
+  const { classifyEngagement, flagRapidLinkActivity } = require("./engagement.controller");
+  const classification = classifyEngagement(event, metadata, campaign, recipient, { trustedButton: action === "click" });
+  await mongoose.connection.transaction(async session => {
+    const active = await Campaign.updateOne({ _id: campaign._id, workspaceId: campaign.workspaceId }, { $inc: { eventRevision: 1 } }, { session });
+    if (!active.matchedCount) return;
+  await CampaignEvent.create([{ ...scope, type: event.event, occurredAt, ...metadata, ...classification,
+    dedupeKey: "firstparty:" + crypto.randomUUID(), provider: "trueblaster", trackingSource: "first_party",
+    sendgridProject: campaign.sendgridProject, sendAttemptId: data.sendAttemptId, url: data.destination || "", linkId: data.linkId,
+    enrichmentStatus: "pending", enrichmentAttempts: 0,
+  }], { session });
+  // No event is discarded. A burst changes only the optional filtered view.
+  if (action === "click") await flagRapidLinkActivity(CampaignEvent, scope, occurredAt, session, { provider: "trueblaster", trackingSource: "first_party" })
+    .catch(error => console.error("Tracking burst check failed:", error.name));
+  });
+  return { campaign, recipient, destination: data.destination };
+}
+
+async function enrichFirstPartyEvents(limit = 10) {
+  const project = process.env.SENDGRID_PROJECT_ID || "";
+  if (!/^[\w-]{1,80}$/.test(project) || (process.env.NODE_ENV === "development" && !/-(?:local|test)$/.test(project))) return 0;
+  let processed = 0;
+  for (let index = 0; index < limit; index++) {
+    const now = new Date();
+    const event = await CampaignEvent.findOneAndUpdate({ provider: "trueblaster", trackingSource: "first_party",
+      sendgridProject: process.env.SENDGRID_PROJECT_ID,
+      $or: [{ enrichmentStatus: "pending" }, { enrichmentStatus: "processing", enrichmentLeaseUntil: { $lt: now } }],
+    }, { $set: { enrichmentStatus: "processing", enrichmentLeaseUntil: new Date(Date.now() + 30000) }, $inc: { enrichmentAttempts: 1 } }, { new: true, sort: { occurredAt: 1 } }).lean();
+    if (!event) break;
+    try {
+      const days = Number(process.env.TRACKING_METADATA_RETENTION_DAYS || 30);
+      const expired = event.occurredAt < new Date(Date.now() - days * 86400000);
+      const geo = expired || event.metadataAnonymizedAt ? { geoStatus: "anonymized" } : await enrichIp(event.ip);
+      const filter = { _id: event._id, enrichmentStatus: "processing", enrichmentLeaseUntil: event.enrichmentLeaseUntil };
+      if (!expired && !event.metadataAnonymizedAt) filter.metadataAnonymizedAt = { $exists: false };
+      await CampaignEvent.updateOne(filter, { $set: { ...geo, enrichmentStatus: "complete" }, $unset: { enrichmentLeaseUntil: 1 } });
+      // Retention can race an in-flight lookup; release the job without restoring erased metadata.
+      await CampaignEvent.updateOne({ _id: event._id, enrichmentStatus: "processing", enrichmentLeaseUntil: event.enrichmentLeaseUntil, metadataAnonymizedAt: { $exists: true } },
+        { $set: { enrichmentStatus: "complete" }, $unset: { enrichmentLeaseUntil: 1 } });
+      processed++;
+    } catch {
+      await CampaignEvent.updateOne({ _id: event._id, enrichmentLeaseUntil: event.enrichmentLeaseUntil }, { $set: { enrichmentStatus: "pending" }, $unset: { enrichmentLeaseUntil: 1 } }).catch(() => {});
+      break;
+    }
+  }
+  return processed;
+}
+
+function startTrackingEnrichment() {
+  let running = null, stopped = false;
+  const tick = () => {
+    if (!stopped && !running) running = enrichFirstPartyEvents().catch(error => console.error("Tracking enrichment failed:", error.name)).finally(() => { running = null; });
+  };
+  const timer = setInterval(tick, 1000); timer.unref(); tick();
+  return async () => { stopped = true; clearInterval(timer); await running; };
 }
 
 // Public endpoints require signed recipient links.
 async function trackPixel(req, res) {
-  await recordTracking(req, "pixel");
+  if (req.method === "HEAD") await resolveTracking(req.query.token, "pixel");
+  else await recordTracking(req, "pixel");
   const pixel = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
   res
-    .set({ "Content-Type": "image/gif", "Cache-Control": "no-cache, no-store, must-revalidate" })
+    .set({ "Content-Type": "image/gif", "Cache-Control": "private, no-cache, no-store, must-revalidate, max-age=0", "Pragma": "no-cache", "Expires": "0", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" })
     .send(pixel);
 }
 
 async function trackClick(req, res) {
-  const { campaign } = await recordTracking(req, "click");
-  if (campaign.redirectUrl) res.redirect(campaign.redirectUrl);
+  const { campaign, destination } = req.method === "HEAD" ? await resolveTracking(req.query.token, "click").then(result => ({ ...result, destination: result.data.destination })) : await recordTracking(req, "click");
+  res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  if (destination) res.redirect(302, destination);
+  else if (campaign.redirectUrl) res.redirect(campaign.redirectUrl);
   else res.send("Thank you for your interest.");
 }
 
@@ -219,4 +312,4 @@ async function trackUnsubscribe(req, res) {
   res.type("html").send(`<!doctype html><meta name="viewport" content="width=device-width"><title>Unsubscribe</title><h1>Unsubscribe from marketing emails</h1><p>Confirm that you want to stop receiving marketing emails from this workspace (campaign: ${htmlEscape(campaign.name)}).</p><form method="post" action="${htmlEscape(action)}"><button name="confirm" value="unsubscribe">Confirm unsubscribe</button></form>`);
 }
 
-module.exports = { publicIp, enrichIp, parseAgent, engagementMetadata, anonymizeTrackingMetadata, startMetadataRetention, ...handlers({ trackPixel, trackClick, trackUnsubscribe }), resolveTracking, recordTracking };
+module.exports = { enrichFirstPartyEvents, startTrackingEnrichment, publicIp, enrichIp, parseAgent, engagementMetadata, anonymizeTrackingMetadata, startMetadataRetention, ...handlers({ trackPixel, trackClick, trackUnsubscribe }), resolveTracking, recordTracking };

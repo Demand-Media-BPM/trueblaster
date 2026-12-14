@@ -42,10 +42,22 @@ function htmlEscape(value) {
     char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 }
 
-function trackingUrl(campaign, recipient, action) {
-  const token = sign({ workspaceId: String(campaign.workspaceId), campaignId: String(campaign._id),
-    recipientId: String(recipient._id), action }, "tracking");
-  return `${process.env.PUBLIC_API_URL.replace(/\/$/, "")}/api/campaign/track-${action}?token=${encodeURIComponent(token)}`;
+function trackingUrl(campaign, recipient, action, options = {}) {
+  const payload = { workspaceId: String(campaign.workspaceId), campaignId: String(campaign._id), recipientId: String(recipient._id), action };
+  if (campaign.trackingSource === "first_party" && action !== "unsubscribe") {
+    if (!/^[a-f0-9-]{36}$/i.test(recipient.sendAttemptId || "")) throw new HttpError(503, "Tracking requires a persisted send attempt");
+    Object.assign(payload, { version: 2, trackingSource: "first_party", sendAttemptId: recipient.sendAttemptId });
+    if (action === "click") {
+      let destination;
+      try { destination = new URL(options.destination); } catch { throw new HttpError(400, "Invalid button destination"); }
+      if (!["http:", "https:"].includes(destination.protocol) || destination.username || destination.password)
+        throw new HttpError(400, "Button destination must use HTTP(S)");
+      Object.assign(payload, { destination: destination.href, linkId: options.linkId });
+    }
+  }
+  const token = sign(payload, "tracking");
+  if (token.length > 4096) throw new HttpError(400, "Button destination is too long for a tracking link");
+  return process.env.PUBLIC_API_URL.replace(/\/$/, "") + "/api/campaign/track-" + action + "?token=" + encodeURIComponent(token);
 }
 
 // These values are administrator-controlled. Campaign request fields cannot approve an address or URL.
@@ -201,8 +213,11 @@ function validateTemplateCompliance(html, css, config) {
   return inspectCompliance(juice(emailDocument(html, css), { removeStyleTags: false }), config);
 }
 
-function complianceFooter(document, config, campaign, recipient, unsubscribeUrl) {
-  const { hasAddress, hasUnsubscribe } = inspectCompliance(document, config, campaign, recipient);
+function complianceFooter(document, config, campaign, recipient, unsubscribeUrl, preview = false) {
+  const inspection = inspectCompliance(document, config, campaign, recipient);
+  const hasAddress = inspection.hasAddress;
+  const $ = preview ? require("cheerio").load(document) : null;
+  const hasUnsubscribe = inspection.hasUnsubscribe || (preview && $("a").toArray().some(el => /unsubscribe/i.test($(el).text()) || $(el).attr("data-tb-unsubscribe") !== undefined));
   if (hasAddress && hasUnsubscribe) return "";
   const company = /{{|<%|\bplaceholder\b|your\s+company|^(?:company name|tbd|n\/?a)$/i.test(config.companyName) ? "" : config.companyName;
   const visible = "display:block!important;visibility:visible!important;opacity:1!important;font-size:12px!important";
@@ -210,6 +225,54 @@ function complianceFooter(document, config, campaign, recipient, unsubscribeUrl)
   const address = hasAddress ? "" : `<div style="${visible}">${company ? `${htmlEscape(company)} &middot; ` : ""}${htmlEscape(config.postalAddress)}</div>`;
   const link = hasUnsubscribe ? "" : `<div style="${visible}"><a href="${htmlEscape(unsubscribeUrl)}" clicktracking="off" style="${visible};color:#666;text-decoration:underline">Unsubscribe</a></div>`;
   return `<div data-trueblaster-compliance="footer" style="${style}">${address}${link}</div>`;
+}
+
+// A campaign destination overrides button links only in the outgoing copy.
+function applyButtonDestination(body, campaign, recipient, unsubscribeUrl) {
+  if (!campaign.redirectUrl || campaign.provider !== "sendgrid") return body;
+  let destination;
+  try { destination = new URL(campaign.redirectUrl); } catch {
+    throw new HttpError(400, "Invalid redirect URL");
+  }
+  if (!["http:", "https:"].includes(destination.protocol) || destination.username || destination.password)
+    throw new HttpError(400, "Redirect URL must use HTTP(S)");
+  const $ = require("cheerio").load(body);
+  const config = complianceConfig({}, campaign);
+  let changed = false;
+  $('a[data-tb-button="true"], a.email-button, a[role="button"], [data-tb-block="button"] a').each((_, element) => {
+    const link = $(element);
+    const href = link.attr("href") || "";
+    if (link.attr("data-tb-unsubscribe") !== undefined || href === unsubscribeUrl ||
+        /<%asm_[^%]*(?:unsubscribe|preferences)[^%]*%>/.test(href) ||
+        trustedUnsubscribeLink(href, config, campaign, recipient)) return;
+    link.attr("href", destination.href);
+    changed = true;
+  });
+  return changed ? $.html() : body;
+}
+
+// Wrap only campaign buttons. Signed destinations cannot be replaced by a query parameter.
+function firstPartyDocument(document, campaign, recipient, unsubscribeUrl) {
+  const $ = require("cheerio").load(document);
+  const config = complianceConfig({}, campaign);
+  const origin = new URL(process.env.PUBLIC_API_URL).origin;
+  $("img").each((_, element) => {
+    const image = $(element);
+    let ownPixel = image.attr("data-tb-tracking-pixel") !== undefined;
+    try { const url = new URL(image.attr("src")); ownPixel ||= url.origin === origin && url.pathname === "/api/campaign/track-pixel"; } catch {}
+    if (ownPixel) image.remove();
+  });
+  $('a[data-tb-button="true"], a.email-button, a[role="button"], [data-tb-block="button"] a').each((index, element) => {
+    const link = $(element), href = link.attr("href") || "";
+    if (link.attr("data-tb-unsubscribe") !== undefined || href === unsubscribeUrl || trustedUnsubscribeLink(href, config, campaign, recipient)) return;
+    let destination;
+    try { destination = new URL(href); } catch { return; }
+    if (!["http:", "https:"].includes(destination.protocol) || destination.username || destination.password) return;
+    link.attr("href", trackingUrl(campaign, recipient, "click", { destination: destination.href, linkId: String(index) }));
+    link.attr("clicktracking", "off");
+  });
+  const pixel = `<img data-tb-tracking-pixel="true" src="${htmlEscape(trackingUrl(campaign, recipient, "pixel"))}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;max-width:1px;max-height:1px" />`;
+  return appendToEmail($.html(), pixel);
 }
 
 function render(campaign, recipient, test = false) {
@@ -223,13 +286,15 @@ function render(campaign, recipient, test = false) {
   const replacements = {
     ...Object.fromEntries(Object.entries(custom).filter(([key]) => /^[a-zA-Z]\w*$/.test(key)).map(([key, value]) => [key, htmlEscape(value)])),
     firstName: htmlEscape(recipient.firstName), lastName: htmlEscape(recipient.lastName),
-    email: htmlEscape(recipient.email), companyName: htmlEscape(recipient.companyName),
+    email: htmlEscape(recipient.previewEmail || recipient.email), companyName: htmlEscape(recipient.companyName),
     trackingPixelUrl: htmlEscape(links.pixel), clickUrl: htmlEscape(links.click), unsubscribeUrl: htmlEscape(links.unsubscribe),
   };
   let source = campaign.html;
+  if (test && campaign.previewOnly) source = source.replace(/<%asm_[^%]+%>/g, token => /raw_url/.test(token) ? "#" : '<a href="#" data-tb-unsubscribe="true">Unsubscribe</a>');
   // SendGrid adds the only engagement pixel for new campaigns; retain legacy routes for old emails.
   if (sendgrid) source = source.replace(/<img\b[^>]*\{\{\s*trackingPixelUrl\s*\}\}[^>]*>/gi, "");
   let body = source.replace(/{{\s*(\w+)\s*}}/g, (whole, key) => replacements[key] === undefined ? whole : replacements[key]);
+  body = applyButtonDestination(body, campaign, recipient, links.unsubscribe);
   // Preserve full documents and their embedded styles; fragments receive a single document wrapper.
   let document = juice(emailDocument(body, campaign.css || ""), { removeStyleTags: false });
   if (!test) {
@@ -238,6 +303,22 @@ function render(campaign, recipient, test = false) {
     if (!sendgrid && !/{{\s*trackingPixelUrl\s*}}/.test(source))
       document = appendToEmail(document, `<img src="${htmlEscape(links.pixel)}" width="1" height="1" alt="" />`);
   }
+  if (test && campaign.previewOnly) {
+    document = appendToEmail(document, complianceFooter(document, complianceConfig({}, campaign), campaign, recipient, "#", true));
+    const $ = require("cheerio").load(document);
+    // Preview copies must not request existing pixels or expose live opt-out actions.
+    $("img").each((_, el) => {
+      const img = $(el), src = img.attr("src") || "";
+      if (img.attr("data-tb-tracking-pixel") !== undefined || /track-pixel|trackingPixelUrl|\/wf\/open/i.test(src) ||
+          (Number(img.attr("width")) === 1 && Number(img.attr("height")) === 1)) img.remove();
+    });
+    $("a").each((_, el) => {
+      const link = $(el), href = link.attr("href") || "";
+      if (/unsubscribe|asm_preferences|track-click/i.test(href) || /unsubscribe/i.test(link.text()) || link.attr("data-tb-unsubscribe") !== undefined || trustedUnsubscribeLink(href, complianceConfig({}, campaign))) link.attr("href", "#");
+    });
+    document = $.html();
+  }
+  if (!test && campaign.trackingSource === "first_party") document = firstPartyDocument(document, campaign, recipient, links.unsubscribe);
   return document;
 }
 
@@ -257,7 +338,7 @@ function buildPayload(campaign, recipient, test = false) {
     reply_to: { email: normalizeEmail(campaign.replyTo || process.env.REPLY_TO_EMAIL || senderEmail) },
     subject: campaign.subject,
     content: [{ type: "text/html", value: render({ ...snapshot, provider: "sendgrid" }, recipient, test) }],
-    tracking_settings: { open_tracking: { enable: true }, click_tracking: { enable: true, enable_text: true },
+    tracking_settings: { open_tracking: { enable: campaign.previewOnly ? false : test || campaign.trackingSource !== "first_party" }, click_tracking: { enable: campaign.previewOnly ? false : test || campaign.trackingSource !== "first_party", enable_text: campaign.previewOnly ? false : test || campaign.trackingSource !== "first_party" },
       subscription_tracking: { enable: false }, ganalytics: { enable: false } },
   };
   if (!test) {
@@ -296,18 +377,85 @@ async function sendEmail(campaign, recipient, test = false, transport = axios) {
   return typeof result.headers?.["x-message-id"] === "string" ? result.headers["x-message-id"] : undefined;
 }
 
-async function sendTestMail(req, res) {
-  const senderEmail = resolveSender(req.workspace);
-  if (req.body.sender && normalizeEmail(req.body.sender) !== normalizeEmail(senderEmail))
-    throw new HttpError(400, "Use the sender configured for this workspace");
-  const email = normalizeEmail(req.body.receiver);
-  const Suppression = require("../models/suppression.model");
-  if (await Suppression.exists({ workspaceId: req.auth.workspaceId, email }))
-    throw new HttpError(400, "Recipient is suppressed in this workspace");
-  await sendEmail({ senderEmail, subject: required(req.body.subject, "Subject", 998),
-    html: required(req.body.body, "Body", 1000000), css: String(req.body.style || "") },
-  { email, firstName: "Tester" }, true);
-  res.json({ success: true });
+// All campaign preview lookups are scoped to the authenticated workspace.
+async function previewContext(req, input) {
+  const Campaign = require("../models/campaign.model");
+  const campaign = await Campaign.findOne({ workspaceId: req.auth.workspaceId, name: required(input.emailId, "Campaign", 150) }).lean();
+  if (!campaign) throw new HttpError(404, "Campaign not found");
+  let contact = { email: "", firstName: "", lastName: "", customFields: {} };
+  if (input.contactId) {
+    if (!require("mongoose").isValidObjectId(input.contactId)) throw new HttpError(400, "Invalid contact");
+    contact = (await listedPreviewContacts(req.auth.workspaceId, { _id: new (require("mongoose").Types.ObjectId)(input.contactId) }, 1))[0];
+    if (!contact) throw new HttpError(404, "Contact not found");
+  }
+  return { campaign: { ...campaign, compliance: complianceConfig(req.workspace, campaign), provider: "sendgrid", previewOnly: true }, contact };
 }
 
-module.exports = { complianceConfig, validateTemplateCompliance, inspectCompliance, checkMailConfig, checkCampaignConfig, resolveSender, htmlEscape, sendEmail, buildPayload, render, trackingUrl, sendTestMail: asyncHandler(sendTestMail) };
+async function getCampaignPreview(req, res) {
+  const { campaign, contact } = await previewContext(req, req.query);
+  res.set("Cache-Control", "no-store");
+  res.json({ html: render(campaign, contact, true), subject: campaign.subject, senderEmail: campaign.senderEmail,
+    senderName: campaign.senderName || "", replyTo: campaign.replyTo || "" });
+}
+
+// Search the union of all existing lists, without duplicates or orphaned contacts.
+async function listedPreviewContacts(workspaceId, match, limit) {
+  const Contact = require("../models/contact.model");
+  const owner = new (require("mongoose").Types.ObjectId)(workspaceId);
+  return Contact.aggregate([
+    { $match: { workspaceId: owner, ...match } },
+    { $sort: { email: 1 } },
+    { $lookup: { from: "list_memberships", let: { contactId: "$_id" }, pipeline: [
+      { $match: { workspaceId: owner, $expr: { $eq: ["$contactId", "$$contactId"] } } },
+      { $lookup: { from: "contact_lists", localField: "listId", foreignField: "_id", as: "list" } },
+      { $match: { "list.workspaceId": owner } },
+      { $limit: 1 },
+    ], as: "previewMembership" } },
+    { $match: { "previewMembership.0": { $exists: true } } },
+    { $limit: limit },
+    { $project: { previewMembership: 0 } },
+  ]);
+}
+
+async function getPreviewContacts(req, res) {
+  const query = String(req.query.search || "").trim().slice(0, 150);
+  const escaped = require("../middleware/request").escapeRegex(query);
+  if (!query) return res.set("Cache-Control", "no-store").json([]);
+  const contacts = await listedPreviewContacts(req.auth.workspaceId, query ? { email: { $regex: escaped, $options: "i" } } : {}, 25);
+  res.set("Cache-Control", "no-store").json(contacts.map(({ _id, email, firstName, lastName }) => ({ _id, email, firstName, lastName })));
+}
+
+async function sendTestMail(req, res) {
+  const senderEmail = resolveSender(req.workspace);
+  const ids = req.body.testRecipientIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 20 || ids.some(id => typeof id !== "string" || !/^[a-f\d]{24}$/i.test(id)) || new Set(ids.map(id => id.toLowerCase())).size !== ids.length)
+    throw new HttpError(400, "Select 1 to 20 saved test users. Add missing emails through Manage test list.");
+  const TestRecipient = require("../models/testRecipient.model");
+  const users = await TestRecipient.find({ workspaceId: req.auth.workspaceId, _id: { $in: ids } }).lean();
+  if (users.length !== ids.length) throw new HttpError(400, "One or more recipients are not in your test list. Use Manage test list.");
+  let campaign;
+  if (req.body.emailId) campaign = (await previewContext(req, { emailId: req.body.emailId })).campaign;
+  else campaign = { senderEmail, senderName: process.env.FROM_NAME, provider: "sendgrid", previewOnly: true,
+    subject: required(req.body.subject, "Subject", 998), html: required(req.body.body, "Body", 1000000), css: String(req.body.style || ""), compliance: complianceConfig(req.workspace) };
+  const Suppression = require("../models/suppression.model");
+  const suppressed = new Set((await Suppression.find({ workspaceId: req.auth.workspaceId, email: { $in: users.map(user => user.email) } }).select("email").lean()).map(row => row.email));
+  // Validate configuration/rendering for the complete batch before making any network request.
+  checkMailConfig({ preview: true });
+  for (const user of users) if (!suppressed.has(user.email)) buildPayload(campaign, user, true);
+  const results = [];
+  for (const id of ids) {
+    const user = users.find(user => String(user._id).toLowerCase() === id.toLowerCase());
+    const result = { id: String(user._id), email: user.email };
+    if (suppressed.has(user.email)) { results.push({ ...result, status: "suppressed", message: "Recipient is suppressed in this workspace" }); continue; }
+    try {
+      await sendEmail(campaign, user, true);
+      results.push({ ...result, status: "accepted", message: "Accepted for sending" });
+    } catch (error) {
+      results.push({ ...result, status: error.definiteRejection ? "failed" : "unknown",
+        message: error.definiteRejection ? "Provider rejected this test email" : "Sending could not be confirmed. Check delivery before retrying." });
+    }
+  }
+  res.json({ success: results.every(result => result.status === "accepted"), results });
+}
+
+module.exports = { getCampaignPreview: asyncHandler(getCampaignPreview), getPreviewContacts: asyncHandler(getPreviewContacts), complianceConfig, validateTemplateCompliance, inspectCompliance, checkMailConfig, checkCampaignConfig, resolveSender, htmlEscape, sendEmail, buildPayload, render, trackingUrl, sendTestMail: asyncHandler(sendTestMail) };

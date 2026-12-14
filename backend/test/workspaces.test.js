@@ -556,7 +556,8 @@ test("workspace isolation across contacts, templates, suppressions, campaigns, t
   );
   await t.test("legacy open/click analytics count signed events only in their workspace", async () => {
     // Simulate a historical SES campaign: new SendGrid campaigns use webhook tracking only.
-    await models.Campaign.updateOne({ _id: cb._id }, { $unset: { provider: 1 } });
+    await models.Campaign.updateOne({ _id: cb._id }, { $unset: { provider: 1, trackingSource: 1 } });
+    cb.trackingSource = undefined;
     await models.CampaignRecipient.updateMany({ campaignId: cb._id }, { $unset: { provider: 1 } });
     const recipient = await models.CampaignRecipient.findOne({
       workspaceId: bob._id,
@@ -648,4 +649,222 @@ test("workspace isolation across contacts, templates, suppressions, campaigns, t
     assert.equal((await request("/api/contact/lists", { token: a })).status, 401);
     assert.equal((await request("/api/contact/lists", { token: b })).status, 200);
   });
+});
+
+test("campaign preview is workspace scoped, safe to view, and sends only untracked test copies", async () => {
+  const owner = await createWorkspace({ name:"Preview owner",slug:"preview-owner",firstName:"Preview",lastName:"Owner",email:"preview-owner@example.com",password:"preview-password" });
+  const outsider = await createWorkspace({ name:"Preview other",slug:"preview-other",firstName:"Other",lastName:"Owner",email:"preview-other@example.com",password:"preview-password" });
+  const token = (await request('/login',{method:'POST',body:{email:'preview-owner@example.com',password:'preview-password'}})).body.token;
+  const otherToken = (await request('/login',{method:'POST',body:{email:'preview-other@example.com',password:'preview-password'}})).body.token;
+  const user = await models.User.findOne({workspaceId:owner._id});
+  const contact = await models.Contact.create({workspaceId:owner._id,email:'preview+person@example.com',firstName:'Ada <Reader>',lastName:'Example',customFields:{offer:'Special'}});
+  const other = await models.Contact.create({workspaceId:outsider._id,email:'foreign-preview@example.com',firstName:'Private'});
+  const list = await models.ContactList.create({workspaceId:owner._id,name:'Preview list'});
+  await models.ListMembership.create({workspaceId:owner._id,listId:list._id,contactId:contact._id});
+  const html='<h1 style="color:purple">Hello {{firstName}}</h1><p>{{email}} {{offer}}</p><a data-tb-button="true" href="https://old.example.com">Explore</a><a data-tb-unsubscribe="true" href="{{unsubscribeUrl}}">Unsubscribe</a><img width="1" height="1" src="https://api.example.com/api/campaign/track-pixel?token=old">';
+  const campaign=await models.Campaign.create({workspaceId:owner._id,createdBy:user._id,name:'Preview fixture',subject:'Preview subject',html,listId:list._id,listName:list.name,senderEmail:'sender@example.com',provider:'sendgrid',trackingSource:'first_party',scheduleTime:new Date(),redirectUrl:'https://new.example.com/offer'});
+  const secondList=await models.ContactList.create({workspaceId:owner._id,name:'Second preview list'});
+  await models.ListMembership.create({workspaceId:owner._id,listId:secondList._id,contactId:contact._id});
+  const orphan=await models.Contact.create({workspaceId:owner._id,email:'preview+orphan@example.com',firstName:'Orphan'});
+  const stale=await models.Contact.create({workspaceId:owner._id,email:'preview+stale@example.com',firstName:'Stale'});
+  await models.ListMembership.create({workspaceId:owner._id,listId:new mongoose.Types.ObjectId(),contactId:stale._id});
+  const url='/api/campaign/preview?emailId='+encodeURIComponent(campaign.name);
+  assert.equal((await request(url)).status,401);
+  assert.equal((await request(url,{token:otherToken})).status,404);
+  assert.equal((await request(url+'&contactId='+other._id,{token})).status,404);
+  assert.equal((await request(url+'&contactId='+orphan._id,{token})).status,404);
+  assert.equal((await request(url+'&contactId='+stale._id,{token})).status,404);
+  const result=await request(url+'&contactId='+contact._id,{token});
+  assert.equal(result.status,200);
+  assert(result.body.html.includes('Ada &lt;Reader&gt;'));
+  assert(result.body.html.includes('Special'));
+  assert(result.body.html.includes('https://new.example.com/offer'));
+  assert(result.body.html.includes(process.env.COMPANY_POSTAL_ADDRESS));
+  assert(!result.body.html.includes('track-pixel'));
+  assert.equal((result.body.html.match(/>Unsubscribe</g)||[]).length,1);
+  const search=await request('/api/campaign/preview-contacts?search='+encodeURIComponent('preview+'),{token});
+  assert.deepEqual(search.body.map(c=>c.email),[contact.email]);
+  const testUser = await require("../src/models/testRecipient.model").create({workspaceId:owner._id,email:"test@example.com",firstName:"Test",lastName:"Reader"});
+  const before=[await models.CampaignRecipient.countDocuments(),await models.CampaignEvent.countDocuments()];
+  const axios=require('axios'), original=axios.post;let payload;
+  axios.post=async(url,body)=>{assert.equal(url,'https://api.sendgrid.com/v3/mail/send');payload=body;return {status:202,headers:{}};};
+  try {
+    const sent=await request('/api/campaign/send-test-mail',{token,method:'POST',body:{emailId:campaign.name,testRecipientIds:[String(testUser._id)]}});
+    assert.equal(sent.status,200);
+    assert.equal(payload.personalizations[0].to[0].email,'test@example.com');
+    assert(payload.content[0].value.includes(testUser.email));
+    assert(payload.content[0].value.includes('Hello Test'));
+    assert.equal(payload.personalizations[0].custom_args.tb_message_kind,'test');
+    assert.equal(payload.tracking_settings.open_tracking.enable,false);
+    assert.equal(payload.tracking_settings.click_tracking.enable,false);
+    assert(!payload.content[0].value.includes('track-pixel'));
+    const blocked=await request('/api/campaign/send-test-mail',{token:otherToken,method:'POST',body:{emailId:campaign.name,testRecipientIds:[String(testUser._id)]}});
+    assert.equal(blocked.status,400);
+    await models.Suppression.create({workspaceId:owner._id,email:'preview-blocked@example.com',reason:'unsubscribed'});
+    assert.equal((await request('/api/campaign/send-test-mail',{token,method:'POST',body:{emailId:campaign.name,receiver:'preview-blocked@example.com'}})).status,400);
+  } finally {axios.post=original;}
+  assert.deepEqual([await models.CampaignRecipient.countDocuments(),await models.CampaignEvent.countDocuments()],before);
+  assert.equal((await models.Campaign.findById(campaign._id)).html,html);
+});
+
+test('workspace test list enforces ownership, duplicate protection, cap and personalized partial sends', async () => {
+  const TestRecipient=require('../src/models/testRecipient.model');
+  const owner=await createWorkspace({name:'Test list owner',slug:'test-list-owner',firstName:'List',lastName:'Owner',email:'list-owner@example.com',password:'test-password'});
+  const outsider=await createWorkspace({name:'Test list other',slug:'test-list-other',firstName:'Other',lastName:'Owner',email:'list-other@example.com',password:'test-password'});
+  const token=(await request('/login',{method:'POST',body:{email:'list-owner@example.com',password:'test-password'}})).body.token;
+  const otherToken=(await request('/login',{method:'POST',body:{email:'list-other@example.com',password:'test-password'}})).body.token;
+  const url='/api/campaign/test-recipients';
+  assert.equal((await request(url)).status,401);
+  const add=body=>request(url,{token,method:'POST',body});
+  const a=await add({firstName:'Ada <Reader>',lastName:'One',email:'ADA@example.com'});
+  assert.equal(a.status,201);assert.equal(a.body.email,'ada@example.com');
+  const duplicate=await add({firstName:'Ada',lastName:'Two',email:'ada@EXAMPLE.com'});assert.equal(duplicate.status,409);
+  assert.equal((await add({firstName:'',lastName:'Reader',email:'invalid'})).status,400);
+  assert.equal((await request(url,{token:otherToken})).body.length,0);
+  assert.equal((await request(url+'/'+a.body._id,{token:otherToken,method:'PUT',body:{firstName:'Foreign',lastName:'Edit',email:'foreign@example.com'}})).status,404);
+  assert.equal((await request(url+'/'+a.body._id,{token:otherToken,method:'DELETE'})).status,404);
+  const edited=await request(url+'/'+a.body._id,{token,method:'PUT',body:{firstName:'Ada <Reader>',lastName:'Updated',email:'ada@example.com'}});assert.equal(edited.status,200);
+  const b=(await add({firstName:'Bob',lastName:'Two',email:'bob@example.com'})).body;
+  const c=(await add({firstName:'Carol',lastName:'Three',email:'carol@example.com'})).body;
+  const d=(await add({firstName:'Dave',lastName:'Four',email:'dave@example.com'})).body;
+  const e=(await add({firstName:'Eve',lastName:'Five',email:'eve@example.com'})).body;
+  await models.Suppression.create({workspaceId:owner._id,email:d.email,reason:'unsubscribed'});
+  const before={contacts:await models.Contact.countDocuments(),recipients:await models.CampaignRecipient.countDocuments(),events:await models.CampaignEvent.countDocuments()};
+  const axios=require('axios'),original=axios.post;const messages=[];
+  axios.post=async(url,payload)=>{messages.push(payload);const email=payload.personalizations[0].to[0].email;
+    if(email===b.email)return {status:400,headers:{}};
+    if(email===c.email)throw new Error('Fake connection interrupted');
+    return {status:202,headers:{}};
+  };
+  try {
+    const body={subject:'Personalized preview',body:'<p>Hello {{firstName}} {{lastName}} {{email}}</p>',testRecipientIds:[a.body._id,b._id,c._id,d._id,e._id]};
+    const denied=await request('/api/campaign/send-test-mail',{token:otherToken,method:'POST',body});assert.equal(denied.status,400);assert.equal(messages.length,0);
+    const raw=await request('/api/campaign/send-test-mail',{token,method:'POST',body:{receiver:'unlisted@example.com',subject:'Test',body:'Test'}});assert.equal(raw.status,400);
+    const result=await request('/api/campaign/send-test-mail',{token,method:'POST',body});
+    assert.equal(result.status,200);assert.equal(result.body.success,false);
+    assert.deepEqual(result.body.results.map(row=>row.status),['accepted','failed','unknown','suppressed','accepted']);
+    assert.equal(messages.length,4);
+    assert(messages[0].content[0].value.includes('Ada &lt;Reader&gt; Updated ada@example.com'));
+    assert(messages[1].content[0].value.includes('Hello Bob Two bob@example.com'));
+    assert(messages[3].content[0].value.includes('Hello Eve Five eve@example.com'));
+    for(const payload of messages){assert.equal(payload.personalizations[0].to.length,1);assert.equal(payload.tracking_settings.open_tracking.enable,false);assert.equal(payload.tracking_settings.click_tracking.enable,false);assert.equal(payload.personalizations[0].custom_args.tb_message_kind,'test');}
+    const repeated=await request('/api/campaign/send-test-mail',{token,method:'POST',body:{...body,testRecipientIds:[a.body._id,a.body._id]}});assert.equal(repeated.status,400);
+  } finally {axios.post=original;}
+  assert.deepEqual({contacts:await models.Contact.countDocuments(),recipients:await models.CampaignRecipient.countDocuments(),events:await models.CampaignEvent.countDocuments()},before);
+  assert.equal((await request(url+'/'+e._id,{token,method:'DELETE'})).status,200);
+  assert.equal(await TestRecipient.exists({_id:e._id}),null);
+  // Concurrent mutations serialize even if the new collection's unique index has not been built.
+  const twins=await Promise.all([add({firstName:'Twin',lastName:'One',email:'twin@example.com'}),add({firstName:'Twin',lastName:'Two',email:'TWIN@example.com'})]);
+  assert.deepEqual(twins.map(row=>row.status).sort(),[201,409]);
+  const count=await TestRecipient.countDocuments({workspaceId:owner._id});
+  const fill=await Promise.all(Array.from({length:21-count},(_,i)=>add({firstName:'Limit',lastName:String(i),email:'limit'+i+'@example.com'})));
+  assert.equal(fill.filter(row=>row.status===201).length,20-count);
+  assert.equal(fill.filter(row=>row.status===400).length,1);
+  assert.equal(await TestRecipient.countDocuments({workspaceId:owner._id}),20);
+});
+
+test('campaign duplicate drafts and permanent deletion preserve isolation, worker safety and old opt-outs',async()=>{
+  const owner=await createWorkspace({name:'Campaign actions',slug:'campaign-actions',firstName:'Actions',lastName:'Owner',email:'actions@example.com',password:'test-password'});
+  const token=(await request('/login',{method:'POST',body:{email:'actions@example.com',password:'test-password'}})).body.token;
+  const user=await models.User.findOne({workspaceId:owner._id});
+  const list=await models.ContactList.create({workspaceId:owner._id,name:'Actions list'});
+  const contact=await models.Contact.create({workspaceId:owner._id,email:'actions-reader@example.com',firstName:'Reader'});
+  const template=await models.Template.create({workspaceId:owner._id,name:'Actions template',html:'Original template'});
+  const make=async(name,status='completed')=>models.Campaign.create({workspaceId:owner._id,createdBy:user._id,listId:list._id,listName:list.name,name,status,subject:'Original subject',html:'\n<p>Hello {{firstName}}</p>\n',css:'p{color:purple}',redirectUrl:'https://example.com/offer',senderEmail:'sender@example.com',provider:'sendgrid',trackingSource:'first_party',sendgridProject:process.env.SENDGRID_PROJECT_ID,scheduleTime:new Date()});
+  const original=await make('Actions original');await make('Actions original_copy');
+  const count=await models.Campaign.countDocuments();
+  const draft=await request('/api/campaign/duplicate-campaign?emailId=Actions%20original',{token});
+  assert.equal(draft.status,200);assert.equal(draft.body.emailId,'Actions original_copy_2');
+  assert.equal(draft.body.html,original.html);assert.equal(draft.body.css,original.css);assert.equal(draft.body.redirectUrl,original.redirectUrl);assert.equal(draft.body.listName,list.name);
+  assert.equal(await models.Campaign.countDocuments(),count);assert(!('recipients' in draft.body));
+  const matched=await models.Template.create({workspaceId:owner._id,name:'Legacy match',html:original.html+'  ',css:original.css});
+  assert.equal((await request('/api/campaign/duplicate-campaign?emailId=Actions%20original',{token})).body.templateId,String(matched._id));
+  original.templateId=matched._id;await original.save();
+  matched.html='<p>Updated saved version</p>';await matched.save();
+  const linked=await request('/api/campaign/duplicate-campaign?emailId=Actions%20original',{token});
+  assert.equal(linked.body.templateId,String(matched._id));assert.equal(linked.body.html,original.html);
+  await models.Template.deleteOne({_id:matched._id});
+  assert.equal((await request('/api/campaign/duplicate-campaign?emailId=Actions%20original',{token})).body.templateId,'');
+  assert.equal((await request('/api/campaign/duplicate-campaign?emailId=Actions%20original')).status,401);
+  const other=await models.Workspace.create({name:'Other actions',slug:'other-actions'});
+  const foreignUser=await models.User.create({workspaceId:other._id,firstName:'Foreign',lastName:'Owner',email:'foreign-actions@example.com',passwordHash:'unused'});
+  const foreignToken=sign({userId:String(foreignUser._id),workspaceId:String(other._id),version:foreignUser.tokenVersion},'auth',60);
+  assert.equal((await request('/api/campaign/duplicate-campaign?emailId=Actions%20original',{token:foreignToken})).status,404);
+  assert.equal((await request('/api/campaign/campaign',{token:foreignToken,method:'DELETE',body:{emailId:original.name}})).status,404);
+  const recipient=await models.CampaignRecipient.create({workspaceId:owner._id,campaignId:original._id,contactId:contact._id,email:contact.email,status:'accepted',sendAt:new Date(),sendAttemptId:require('crypto').randomUUID()});
+  const relative=url=>{const parsed=new URL(url);return parsed.pathname+parsed.search;};
+  const pixel=relative(trackingUrl(original,recipient,'pixel'));
+  const click=relative(trackingUrl(original,recipient,'click',{destination:'https://example.com/offer',linkId:'0'}));
+  const unsubscribe=relative(trackingUrl(original,recipient,'unsubscribe'));
+  assert.equal((await request(pixel)).status,200);
+  const scope={workspaceId:owner._id,campaignId:original._id};
+  assert.equal(await models.CampaignEvent.countDocuments(scope),1);
+  const removed=await request('/api/campaign/campaign',{token,method:'DELETE',body:{emailId:original.name}});
+  assert.equal(removed.status,200);assert.equal(await models.Campaign.exists({_id:original._id}),null);
+  assert.equal(await models.CampaignRecipient.countDocuments(scope),0);assert.equal(await models.CampaignEvent.countDocuments(scope),0);
+  assert(await models.Contact.exists({_id:contact._id}));assert(await models.ContactList.exists({_id:list._id}));assert(await models.Template.exists({_id:template._id}));
+  assert.equal((await request(pixel)).status,200);assert.equal((await request(click)).headers.get('location'),'https://example.com/offer');
+  assert.equal((await request(unsubscribe)).status,200);
+  assert.equal((await request(unsubscribe,{method:'POST',body:{confirm:'unsubscribe'}})).status,200);
+  assert(await models.Suppression.exists({workspaceId:owner._id,email:contact.email,reason:'unsubscribed'}));
+  assert.equal(await models.CampaignEvent.countDocuments(scope),0);assert.equal(await models.CampaignRecipient.countDocuments(scope),0);
+  const route=await require('../src/models/campaignLink.model').findById(recipient._id).lean();assert.equal(route.email,contact.email);assert(!route.html&&!route.firstName&&!route.ip);
+  assert.equal((await request(pixel.replace(/token=./,'token=x'))).status,400);
+  for(const status of ['running','needs_review']){const campaign=await make('Protected '+status,status);assert.equal((await request('/api/campaign/campaign',{token,method:'DELETE',body:{emailId:campaign.name}})).status,409);assert(await models.Campaign.exists({_id:campaign._id}));}
+  const racing=await make('Racing queued','queued');
+  const [deletion,claim]=await Promise.all([request('/api/campaign/campaign',{token,method:'DELETE',body:{emailId:racing.name}}),models.Campaign.findOneAndUpdate({_id:racing._id,status:'queued'},{$set:{status:'running',leaseOwner:'test',leaseUntil:new Date(Date.now()+60000)}},{new:true})]);
+  if(deletion.status===200)assert.equal(claim,null);else{assert.equal(deletion.status,409);assert(claim);}
+  const raced=await make('Racing tracking');const r=await models.CampaignRecipient.create({workspaceId:owner._id,campaignId:raced._id,contactId:contact._id,email:contact.email,status:'accepted',sendAt:new Date(),sendAttemptId:require('crypto').randomUUID()});
+  const racePixel=relative(trackingUrl(raced,r,'pixel'));
+  await Promise.all([request(racePixel),request('/api/campaign/campaign',{token,method:'DELETE',body:{emailId:raced.name}}),request(racePixel)]);
+  assert.equal(await models.CampaignEvent.countDocuments({campaignId:raced._id}),0);
+  await models.ContactList.deleteOne({_id:list._id});
+  const missing=await request('/api/campaign/duplicate-campaign?emailId=Actions%20original_copy',{token});assert.equal(missing.body.listName,'');assert(missing.body.warning);
+});
+
+test('bulk workbook contains ordered styled campaign sections, approved columns and blank separators',async()=>{
+  const ExcelJS=require('exceljs');
+  const owner=await createWorkspace({name:'Bulk reports',slug:'bulk-reports',firstName:'Bulk',lastName:'Owner',email:'bulk-owner@example.com',password:'test-password'});
+  const token=(await request('/login',{method:'POST',body:{email:'bulk-owner@example.com',password:'test-password'}})).body.token;
+  const user=await models.User.findOne({workspaceId:owner._id});
+  const make=name=>models.Campaign.create({workspaceId:owner._id,createdBy:user._id,listId:new mongoose.Types.ObjectId(),listName:'Report list',name,subject:'Fixture',html:'<p>Fixture</p>',senderEmail:'sender@example.com',provider:'sendgrid',trackingSource:'first_party',scheduleTime:new Date(),status:'completed'});
+  const a=await make('Alpha bulk'),b=await make('=SUM(1,1)'),empty=await make('Empty bulk');
+  const sent=new Date('2026-12-01T10:00:00.000Z');
+  for(const campaign of [a,b]) await models.CampaignRecipient.create({workspaceId:owner._id,campaignId:campaign._id,contactId:new mongoose.Types.ObjectId(),email:(campaign===a?'alpha':'beta')+'@example.com',status:'delivered',deliveryStatus:'delivered',bounceStatus:'no',unsubscribe:false,sendAt:sent,processedAt:new Date(sent.getTime()+123)});
+  const legacy=await make('Legacy bulk');
+  legacy.trackingSource=undefined;legacy.html='<a data-tb-button="true" href="https://example.com/legacy">Explore</a>';await legacy.save();
+  const legacyRecipient=await models.CampaignRecipient.create({workspaceId:owner._id,campaignId:legacy._id,contactId:new mongoose.Types.ObjectId(),email:'legacy-export@example.com',status:'delivered'});
+  await models.CampaignEvent.create({workspaceId:owner._id,campaignId:legacy._id,recipientId:legacyRecipient._id,type:'click',provider:'sendgrid',dedupeKey:'legacy-bulk-fixture',occurredAt:sent,userAgent:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36',url:'https://example.com/legacy'});
+  const before={campaigns:await models.Campaign.countDocuments(),recipients:await models.CampaignRecipient.countDocuments(),events:await models.CampaignEvent.countDocuments()};
+  const post=body=>fetch(base+'/api/campaign/bulk-report',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const response=await post({emailIds:[b.name,a.name,empty.name]});
+  assert.equal(response.status,200);assert(response.headers.get('content-type').includes('spreadsheetml.sheet'));
+  const buffer=Buffer.from(await response.arrayBuffer());assert.equal(buffer.subarray(0,2).toString(),'PK');
+  const workbook=new ExcelJS.Workbook();await workbook.xlsx.load(buffer);assert.equal(workbook.worksheets.length,1);
+  const sheet=workbook.worksheets[0];assert.equal(sheet.name,'Campaign reports');assert.equal(sheet.getCell('A2').value,'Exported at (UTC)');assert(Number.isFinite(Date.parse(sheet.getCell('B2').value)));
+  const fields=['Campaign','Email','Delivery status','Bounced','Unsubscribed','Send At','Last activity','Open count','Click count','Last Open','Last Click','IP','City','Region','Country','Device','Browser','OS','ProcessedAt','ClickedURL'];
+  assert(sheet.getCell('A4').value.startsWith(b.name));assert.equal(sheet.getCell('A4').font.bold,true);
+  assert.deepEqual(sheet.getRow(5).values.slice(1),fields);assert.equal(sheet.getCell('A5').font.bold,true);
+  assert.equal(sheet.getCell('A6').value,b.name);assert.equal(sheet.getCell('A6').type,ExcelJS.ValueType.String);
+  assert.equal(sheet.getCell('B6').value,'beta@example.com');assert.equal(sheet.getCell('C6').value,'Delivered');assert.equal(sheet.getCell('D6').value,'No');assert.equal(sheet.getCell('E6').value,'No');
+  assert.equal(sheet.getCell('H6').value,0);assert.equal(sheet.getCell('I6').value,0);assert.equal(sheet.getCell('L6').value,'NA');assert.equal(sheet.getCell('S6').value,new Date(sent.getTime()+123).toISOString());assert.equal(sheet.getCell('G6').value,new Date(sent.getTime()+123).toISOString());assert.equal(sheet.getCell('T6').value,'NA');
+  assert.equal(sheet.getRow(7).hasValues,false);assert(sheet.getCell('A8').value.startsWith(a.name));assert.deepEqual(sheet.getRow(9).values.slice(1),fields);
+  assert.equal(sheet.getRow(11).hasValues,false);assert(sheet.getCell('A12').value.startsWith(empty.name));assert.equal(sheet.getCell('A14').value,'No recipient records');
+  assert.equal(sheet.getColumn(20).width,60);assert.equal(sheet.getCell('T6').alignment.wrapText,true);
+  const legacyResponse=await post({emailIds:[legacy.name]});assert.equal(legacyResponse.status,200);
+  const legacyBook=new ExcelJS.Workbook();await legacyBook.xlsx.load(Buffer.from(await legacyResponse.arrayBuffer()));
+  assert.equal(legacyBook.worksheets[0].getCell('I6').value,1);
+  const other=await models.Workspace.create({name:'Foreign bulk',slug:'foreign-bulk'});
+  const foreign=await models.Campaign.create({workspaceId:other._id,createdBy:user._id,listId:new mongoose.Types.ObjectId(),listName:'Other',name:'Foreign bulk campaign',subject:'Private',html:'Private',senderEmail:'sender@example.com',scheduleTime:new Date()});
+  for(const body of [{emailIds:[]},{emailIds:[a.name,a.name]},{emailIds:[null]},{emailIds:Array(501).fill(a.name)}]) assert.equal((await post(body)).status,400);
+  assert.equal((await post({emailIds:[a.name,foreign.name]})).status,404);
+  assert.equal((await post({emailIds:[a.name,'Deleted campaign']})).status,404);
+  assert.equal((await fetch(base+'/api/campaign/bulk-report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({emailIds:[a.name]})})).status,401);
+  const aggregate=models.CampaignRecipient.aggregate;
+  try { models.CampaignRecipient.aggregate=async()=>[{_id:a._id,total:1048576}];assert.equal((await post({emailIds:[a.name]})).status,400); }
+  finally {models.CampaignRecipient.aggregate=aggregate;}
+  const exists=models.Campaign.exists;
+  try { models.Campaign.exists=async()=>null;const failed=await post({emailIds:[a.name]});assert.equal(failed.status,409);assert(failed.headers.get('content-type').includes('application/json')); }
+  finally {models.Campaign.exists=exists;}
+  assert.deepEqual({campaigns:await models.Campaign.countDocuments(),recipients:await models.CampaignRecipient.countDocuments(),events:await models.CampaignEvent.countDocuments()},{...before,campaigns:before.campaigns+1});
 });

@@ -38,3 +38,39 @@ Uploaded images are stored by the backend and require a publicly reachable PUBLI
 The editor now uses named sections, columns, and independently wrapped content blocks. Use Email sections on the left to insert a one-, two-, or three-column section between existing sections. Select content and use the right-hand horizontal/vertical position controls, Centre both ways, height, and padding. Selecting a column exposes insertion before/after it; column widths rebalance equally, with up to four columns per section and at least one remaining column. Move, duplicate, delete, and undo work on the selected scope shown in the breadcrumb.
 
 Vertical middle/bottom positioning adds a 160px container if its height is Auto; the height field can change or clear it. Saved HTML uses presentation tables and align/valign attributes instead of flexbox positioning. Simple existing body content is adapted locally when opened; its data is not changed until Save. Imported merged or multi-row tables retain their structure and do not expose the simple column tools.
+
+## Contact report images
+
+In Campaign analytics > Contact details, click a recipient email to open a read-only details popup. Download as image saves that recipient as a PNG. The table toolbar has a separate Download as image button for all contacts matching the current search, recipient filter and engagement view.
+
+Exports use readable recipient cards, not the wide table. Up to four contacts fit on each image; a larger selection downloads as one ZIP containing numbered PNG pages. Each report includes the campaign name, selected view and capture time. Values are frozen when the popup opens or the table export starts, so live updates cannot change a report halfway through. Missing values remain NA, while zero counts and No remain visible. Location and device fields reuse existing click metadata.
+
+Progress and cancellation are available during export. Large selections take longer and use browser memory; use search/filters to narrow the selection when needed. Image generation runs locally in the browser without remote screenshot services. JSZip is loaded only for multi-page exports. No backend or environment configuration is required.
+
+## Campaign preview and test copies
+
+Click the campaign preview image in the analytics header to open Preview & test. The dialog shows a scrollable, sandboxed email with desktop/mobile widths. Search emails across all existing workspace contact lists to preview personalization, then select one or more saved test users and explicitly send preview emails. Each test recipient uses their own saved name and email, independently of the contact displayed on screen. The backend renders the saved campaign with its button URL override and configured compliance footer. Preview copies disable tracking and unsubscribe actions, carry test-only SendGrid identifiers, and do not create campaign recipients or analytics events. Original campaign HTML/CSS remain unchanged. Suppressed recipients remain blocked.
+
+The backend provides authenticated GET /api/campaign/preview and GET /api/campaign/preview-contacts; the existing POST /api/campaign/send-test-mail requires testRecipientIds (1 to 20 saved workspace test-user IDs), plus emailId for campaign copies or subject/body/style for a selected template. Raw recipient addresses are no longer accepted. No new environment variables or dependencies are required. A browser preview approximates layout; use the emailed copy to check a real mail client.
+
+## Shared workspace test list
+
+Both Send Test Mail and the campaign Preview & test dialog provide Manage test list. Add, edit or remove up to 20 users, each with first name, last name and email. Duplicate emails are checked case-insensitively. Search names/emails in the multi-select, then select the recipients to send a separate personalized copy to each. Unknown emails must be saved through Manage test list first. Changes refresh the open picker immediately. The list starts empty; existing marketing contacts are not copied automatically.
+
+Results distinguish provider acceptance, definite rejection, suppression and an unconfirmed send. Accepted/unconfirmed recipients are removed from the retry selection; failures are never automatically retried. If the whole HTTP response is lost, check inboxes/provider activity before retrying. Test copies have no active tracking or unsubscribe actions, and do not affect campaign analytics or marketing lists.
+
+## Campaign actions
+
+Use the three-dot menu at the end of each campaign row. Duplicate opens the existing creation form with copied content/settings and a unique _copy name; no copy is saved until Send Now or Schedule is submitted. Scheduling resets and must be chosen again. A missing original list must be replaced. The original content remains loaded unless a replacement template is selected. Opening Create Campaign normally clears a prior duplicate draft.
+
+Delete campaign opens an explicit permanent-delete confirmation. Sending/review campaigns cannot be deleted. On success the row disappears; on failure the dialog retains the campaign and explains the error. The campaign report/sending records are deleted, while marketing contacts/lists, saved templates and suppressions stay intact. Minimal backend routes preserve unsubscribe and old-link behavior.
+
+Duplicate forms select the original saved template when its reference still exists. Older campaigns without a reference use an unambiguous content match, ignoring outer HTML whitespace. Deleted templates show Select Template while retaining the copied campaign content. New campaign submissions store the selected template reference; changing the dropdown explicitly replaces the content.
+
+## Bulk campaign report export
+
+Select campaigns using their row checkboxes, then click Export reports (N) at the top right. Select all applies only to the current search; previously selected hidden campaigns stay selected and remain included in the selected count. Clear selection removes all selections. Reports follow the current campaign display order. Preparing Excel disables repeated exports and selection edits. Errors keep the selection available for correction/retry.
+
+One .xlsx workbook contains one Campaign reports sheet: export timestamp, campaign heading, the approved 20-column header and recipient rows, then exactly one blank row before the next campaign. Headings are bold, columns have readable widths and URLs wrap. Missing values remain NA and zero counts remain numeric zero. Empty campaigns show No recipient records. Each section uses that campaign's default analytics view and labels it in the heading. Dates are UTC. Values reflect data read during generation.
+
+Exports allow up to 500 campaigns and must fit Excel's 1,048,576-row single-sheet limit. Missing/inaccessible or concurrently deleted campaigns fail the request instead of silently skipping reports. Downloads use the existing authenticated API session.

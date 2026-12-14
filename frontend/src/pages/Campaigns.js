@@ -1,11 +1,13 @@
+import { subscribeCampaignAnalytics } from "../utilities/campaignLive";
 import PageHeader from "../component/PageHeader";
-import { Search, Plus, Mail, Megaphone } from "lucide-react";
-import Grid from "@mui/material/GridLegacy";
+import { Search, Plus, Mail, Megaphone, MoreVertical, Download } from "lucide-react";
+import CampaignAnalytics from "../component/CampaignAnalytics";
 import { API_URL, getErrorMessage, formatDate, statusLabel } from "../utilities/api";
-import { downloadCampaignCsv } from "../utilities/downloads";
+import { downloadCampaignCsv, downloadBulkCampaignReports } from "../utilities/downloads";
 import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   Box,
+  Checkbox,
   Button,
   Dialog,
   DialogTitle,
@@ -13,6 +15,8 @@ import {
   DialogActions,
   TextField,
   Typography,
+  Menu,
+  IconButton,
   MenuItem,
   Select,
   FormControl,
@@ -24,9 +28,6 @@ import {
   TableBody,
   Alert,
   AlertTitle,
-  Paper,
-  Tabs,
-  Tab,
 } from "@mui/material";
 import axios from "axios";
 import TemplateDropdown from "../component/TemplateDropdown";
@@ -38,21 +39,26 @@ import { LocalizationProvider } from "@mui/x-date-pickers/LocalizationProvider";
 import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
 
 // Poll one campaign without overlapping requests or updating an unmounted component.
-function CampaignProgress({ emailId }) {
+function CampaignProgress({ emailId, campaignStatus, visible }) {
   const [progress, setProgress] = React.useState(0);
   const [status, setStatus] = React.useState("Waiting...");
 
   React.useEffect(() => {
     let disposed = false;
     let busy = false;
+    let finished = false;
+    const terminal = value => ["completed", "failed", "needs_review"].includes(value);
+    if (!visible) return;
     const poll = async () => {
-      if (busy) return;
+      if (busy || finished || document.visibilityState === "hidden") return;
       busy = true;
       try {
         const { data } = await axios.get(`${API_URL}/api/campaign/send-campaign-progress`, {
           params: { emailId },
         });
         if (!disposed) {
+          finished = terminal(data.status) || terminal(campaignStatus);
+          if (finished) clearInterval(interval);
           setProgress(data.total ? Math.round((data.processed / data.total) * 100) : 0);
           setStatus(`${statusLabel(data.status)}: ${data.sent}/${data.total} accepted`);
         }
@@ -62,13 +68,14 @@ function CampaignProgress({ emailId }) {
         busy = false;
       }
     };
+    // Fetch final progress once, then stop polling after submission finishes.
+    const interval = terminal(campaignStatus) ? undefined : setInterval(poll, 2000);
     poll();
-    const interval = setInterval(poll, 2000);
     return () => {
       disposed = true;
       clearInterval(interval);
     };
-  }, [emailId]);
+  }, [emailId, campaignStatus, visible]);
 
   return (
     <Box sx={{ width: "100%", mt: 1 }}>
@@ -81,24 +88,39 @@ function CampaignProgress({ emailId }) {
 }
 
 export default function Campaigns() {
+  const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== "hidden");
+  useEffect(() => {
+    const updateVisibility = () => setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, []);
   const [campaigns, setCampaigns] = useState([]);
+  const [selectedCampaigns, setSelectedCampaigns] = useState([]);
+  const [bulkBusy, setBulkBusy] = useState(false), [bulkError, setBulkError] = useState(""), [bulkNotice, setBulkNotice] = useState("");
+  const bulkController = useRef(null), bulkMounted = useRef(true);
+  useEffect(() => { bulkMounted.current = true; return () => { bulkMounted.current = false; bulkController.current?.abort(); }; }, []);
   const [campaignSearch, setCampaignSearch] = useState("");
   const [error, setError] = useState("");
   const [mailReady, setMailReady] = useState(null);
   const [mailConfigurationMessage, setMailConfigurationMessage] = useState("");
-  const pollBusy = useRef(false);
+  const pollBusy = useRef(false), listRevision = useRef(0), actionGuard = useRef(false);
+  const [actionMenu, setActionMenu] = useState(null), [deleteTarget, setDeleteTarget] = useState(null);
+  const [actionBusy, setActionBusy] = useState(false), [actionError, setActionError] = useState("");
+  const [duplicateMode, setDuplicateMode] = useState(false), [draftWarning, setDraftWarning] = useState("");
   const [listOptions, setListOptions] = useState([]);
   const [open, setOpen] = useState(false);
   const [campaignName, setCampaignName] = useState("");
   const [selectedList, setSelectedList] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [style, setStyle] = useState("");
   const [loading, setLoading] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [testOpen, setTestOpen] = useState(false);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
-  const [analyticsTab, setAnalyticsTab] = useState(0);
+  const [analyticsView, setAnalyticsView] = useState("all");
+
   const [dialogData, setDialogData] = useState([]);
   const [campaignSummary, setCampaignSummary] = useState(null);
   const [selectedEmailId, setSelectedEmailId] = useState(null);
@@ -111,6 +133,7 @@ export default function Campaigns() {
   const fetchCampaigns = useCallback(async () => {
     if (pollBusy.current) return;
     pollBusy.current = true;
+    const revision = listRevision.current;
     try {
       const res = await axios.get(`${BASE_URL}/api/campaign/campaign-ids`, {
         headers: { "ngrok-skip-browser-warning": "true" },
@@ -124,10 +147,11 @@ export default function Campaigns() {
           return res2.data;
         })
       );
+      if (revision !== listRevision.current) return;
       setCampaigns(data);
       setError("");
     } catch (err) {
-      setError(getErrorMessage(err));
+      if (revision === listRevision.current) setError(getErrorMessage(err));
     } finally {
       pollBusy.current = false;
     }
@@ -184,6 +208,7 @@ export default function Campaigns() {
           emailId: campaignName,
           subject,
           body,
+          ...(selectedTemplateId ? { templateId: selectedTemplateId } : {}),
           style,
           listName: selectedList,
           redirectUrl,
@@ -207,7 +232,7 @@ export default function Campaigns() {
       setSelectedEmailId(emailId);
       const [summaryRes, detailsRes] = await Promise.all([
         axios.get(`${BASE_URL}/api/campaign/campaign-analytics`, {
-          params: { emailId },
+          params: { emailId, includeContent: true },
           headers: { "ngrok-skip-browser-warning": "true" },
         }),
         axios.get(`${BASE_URL}/api/campaign/campaign-details`, {
@@ -215,52 +240,132 @@ export default function Campaigns() {
           headers: { "ngrok-skip-browser-warning": "true" },
         }),
       ]);
+      setAnalyticsView(summaryRes.data.reportView || (summaryRes.data.trackingSource === "first_party" ? "all" : "filtered"));
       setCampaignSummary(summaryRes.data);
       setDialogData(detailsRes.data);
-      setAnalyticsTab(0);
       setAnalyticsOpen(true);
     } catch (err) {
       setError(getErrorMessage(err));
     }
   };
 
+  useEffect(() => { fetchLists(); }, [fetchLists]);
+
+  // Resume immediately when returning to the list or bringing this tab into view.
   useEffect(() => {
-    const interval = setInterval(fetchCampaigns, 5000);
-    fetchCampaigns();
-    fetchLists();
+    if (!pageVisible || analyticsOpen) return;
+    const refresh = () => { if (document.visibilityState !== "hidden") fetchCampaigns(); };
+    refresh();
+    const interval = setInterval(refresh, 5000);
     return () => clearInterval(interval);
-  }, [fetchCampaigns, fetchLists]);
+  }, [fetchCampaigns, pageVisible, analyticsOpen]);
 
   useEffect(() => {
-    if (!analyticsOpen || !selectedEmailId) return;
-
-    const fetchDetails = async () => {
-      try {
-        const [summaryRes, detailsRes] = await Promise.all([
-          axios.get(`${BASE_URL}/api/campaign/campaign-analytics`, {
-            params: { emailId: selectedEmailId },
-            headers: { "ngrok-skip-browser-warning": "true" },
-          }),
-          axios.get(`${BASE_URL}/api/campaign/campaign-details`, {
-            params: { emailId: selectedEmailId },
-            headers: { "ngrok-skip-browser-warning": "true" },
-          }),
-        ]);
-        setCampaignSummary(summaryRes.data);
-        setDialogData(detailsRes.data);
-      } catch (err) {
-        setError(getErrorMessage(err));
-      }
+    if (!analyticsOpen || !selectedEmailId || !pageVisible) return;
+    let disposed = false, busy = false, live = false, revision = 0;
+    const controller = new AbortController();
+    const applySnapshot = snapshot => {
+      if (disposed || snapshot.summary.emailId !== selectedEmailId) return;
+      setCampaignSummary(previous => ({ ...previous, ...snapshot.summary }));
+      setDialogData(snapshot.details);
     };
+    const fetchDetails = async () => {
+      if (disposed || busy || document.visibilityState === "hidden") return;
+      busy = true;
+      const requestedRevision = ++revision;
+      try {
+        const params = { emailId: selectedEmailId, view: analyticsView };
+        const [summaryRes, detailsRes] = await Promise.all([
+          axios.get(BASE_URL + '/api/campaign/campaign-analytics', { params, signal: controller.signal }),
+          axios.get(BASE_URL + '/api/campaign/campaign-details', { params, signal: controller.signal }),
+        ]);
+        if (requestedRevision === revision) applySnapshot({ summary: summaryRes.data, details: detailsRes.data });
+      } catch (error) {
+        if (!disposed && error.code !== 'ERR_CANCELED') setError(getErrorMessage(error));
+      } finally { busy = false; }
+    };
+    fetchDetails();
+    const url = BASE_URL + '/api/campaign/campaign-analytics?emailId=' + encodeURIComponent(selectedEmailId) + '&view=' + analyticsView;
+    const stop = subscribeCampaignAnalytics(url, {
+      onSnapshot: snapshot => { revision++; applySnapshot(snapshot); },
+      onState: value => { if (!disposed) { live = value === 'live'; if (live) fetchDetails(); } },
+    });
+    const fallback = setInterval(() => { if (!live) fetchDetails(); }, 5000);
+    const reconcile = setInterval(fetchDetails, 30000);
+    window.addEventListener('focus', fetchDetails);
+    window.addEventListener('online', fetchDetails);
+    return () => {
+      disposed = true; stop(); controller.abort(); clearInterval(fallback); clearInterval(reconcile);
+      window.removeEventListener('focus', fetchDetails); window.removeEventListener('online', fetchDetails);
+    };
+  }, [analyticsOpen, selectedEmailId, analyticsView, BASE_URL, pageVisible]);
 
-    fetchDetails(); // initial load
-    const interval = setInterval(fetchDetails, 5000); // update every 5 seconds
+  const openCreate = () => {
+    setSelectedTemplateId(""); setDuplicateMode(false); setDraftWarning(""); setError(""); setStatusText("");
+    setCampaignName(""); setSubject(""); setBody(""); setStyle(""); setSelectedList(""); setRedirectUrl("");
+    setScheduleTime(dayjs().add(5, "minute")); setOpen(true);
+  };
+  const duplicate = async campaign => {
+    if (actionGuard.current) return;
+    actionGuard.current = true; setActionBusy(true); setActionMenu(null); setActionError("");
+    try {
+      const [{ data }, lists] = await Promise.all([
+        axios.get(BASE_URL + "/api/campaign/duplicate-campaign", { params: { emailId: campaign.emailId } }),
+        axios.get(BASE_URL + "/api/campaign/contact-lists"),
+      ]);
+      setSelectedTemplateId(data.templateId || ""); setListOptions(lists.data); setCampaignName(data.emailId); setSubject(data.subject); setBody(data.html); setStyle(data.css);
+      setRedirectUrl(data.redirectUrl); setSelectedList(lists.data.includes(data.listName) ? data.listName : "");
+      setDraftWarning(data.warning || ""); setScheduleTime(null); setDuplicateMode(true);
+      setError(""); setStatusText(""); setOpen(true);
+    } catch (err) { setActionError(getErrorMessage(err)); }
+    finally { actionGuard.current = false; setActionBusy(false); }
+  };
+  const confirmDelete = async () => {
+    if (actionGuard.current || !deleteTarget) return;
+    actionGuard.current = true; setActionBusy(true); setActionError("");
+    try {
+      await axios.delete(BASE_URL + "/api/campaign/campaign", { data: { emailId: deleteTarget.emailId } });
+      listRevision.current++;
+      setCampaigns(previous => previous.filter(campaign => campaign.emailId !== deleteTarget.emailId));
+      setSelectedCampaigns(previous => previous.filter(name => name !== deleteTarget.emailId));
+      setDeleteTarget(null); setStatusText("Campaign permanently deleted.");
+    } catch (err) { setActionError(getErrorMessage(err)); }
+    finally { actionGuard.current = false; setActionBusy(false); }
+  };
 
-    return () => clearInterval(interval); // clean up
-  }, [analyticsOpen, selectedEmailId, BASE_URL]);
+  const orderedCampaigns = [...campaigns].reverse();
+  const visibleCampaigns = orderedCampaigns.filter(campaign => campaign.emailId.toLowerCase().includes(campaignSearch.toLowerCase()));
+  const allMatchingSelected = visibleCampaigns.length > 0 && visibleCampaigns.every(campaign => selectedCampaigns.includes(campaign.emailId));
+  const someMatchingSelected = visibleCampaigns.some(campaign => selectedCampaigns.includes(campaign.emailId));
+  const exportSelected = async () => {
+    if (bulkController.current || !selectedCampaigns.length || selectedCampaigns.length > 500) return;
+    const controller = new AbortController(); bulkController.current = controller;
+    setBulkBusy(true); setBulkError(""); setBulkNotice("");
+    const ordered = orderedCampaigns.filter(campaign => selectedCampaigns.includes(campaign.emailId)).map(campaign => campaign.emailId);
+    // Keep externally deleted selections in the request so missing reports cannot be silently skipped.
+    const names = [...ordered, ...selectedCampaigns.filter(name => !ordered.includes(name))];
+    try {
+      await downloadBulkCampaignReports(names, { signal: controller.signal });
+      if (bulkMounted.current) setBulkNotice("Excel report download started.");
+    } catch (err) { if (bulkMounted.current && err.name !== "AbortError") setBulkError(err.message || "Unable to export reports."); }
+    finally { bulkController.current = null; if (bulkMounted.current) setBulkBusy(false); }
+  };
+
+  if (analyticsOpen && campaignSummary) {
+    return <CampaignAnalytics summary={campaignSummary} rows={dialogData} error={error} view={analyticsView}
+      onClose={() => setAnalyticsOpen(false)}
+      onExport={async () => {
+        try { await downloadCampaignCsv(campaignSummary.emailId, analyticsView); }
+        catch (error) { setError(getErrorMessage(error)); }
+      }} />;
+  }
 
   return (
     <Box className="page">
+      {bulkError && <Alert severity="error" sx={{ mb:2 }}>{bulkError}</Alert>}
+      {bulkNotice && <Alert severity="success" sx={{ mb:2 }}>{bulkNotice}</Alert>}
+      {selectedCampaigns.length > 500 && <Alert severity="warning">Select at most 500 campaigns per export.</Alert>}
+      {actionError && !deleteTarget && <Alert severity="error" sx={{ mb:2 }}>{actionError}</Alert>}
       {error && (
         <Alert severity="error" sx={{ mb: 2 }}>
           {error}
@@ -276,7 +381,7 @@ export default function Campaigns() {
           {statusText}
         </Alert>
       )}
-      <PageHeader title="Email campaigns" section="Marketing" description="Create meaningful messages. Keep an eye on every send." actions={<><Button variant="outlined" startIcon={<Mail size={16} />} onClick={() => setTestOpen(true)}>Send Test Mail</Button><Button variant="contained" startIcon={<Plus size={17} />} onClick={() => setOpen(true)}>Create Campaign</Button></>} />
+      <PageHeader title="Email campaigns" section="Marketing" description="Create meaningful messages. Keep an eye on every send." actions={<><Button variant="outlined" startIcon={<Download size={16} />} onClick={exportSelected} disabled={!selectedCampaigns.length || bulkBusy || selectedCampaigns.length > 500}>{bulkBusy ? "Preparing Excel..." : "Export reports (" + selectedCampaigns.length + ")"}</Button><Button variant="outlined" startIcon={<Mail size={16} />} onClick={() => setTestOpen(true)}>Send Test Mail</Button><Button variant="contained" startIcon={<Plus size={17} />} onClick={openCreate}>Create Campaign</Button></>} />
 
       {loading && (
         <Alert severity="info" sx={{ mb: 2 }}>
@@ -285,12 +390,22 @@ export default function Campaigns() {
         </Alert>
       )}
 
+      <Menu anchorEl={actionMenu?.anchor} open={!!actionMenu} onClose={() => setActionMenu(null)}>
+        <MenuItem onClick={() => duplicate(actionMenu.campaign)}>Duplicate</MenuItem>
+        <MenuItem disabled={['running','needs_review'].includes(actionMenu?.campaign.status)} onClick={() => { setDeleteTarget(actionMenu.campaign); setActionMenu(null); setActionError(""); }} sx={{ color:'error.main' }}>Delete campaign</MenuItem>
+      </Menu>
+      <Dialog open={!!deleteTarget} onClose={actionBusy ? undefined : () => setDeleteTarget(null)} fullWidth maxWidth="sm" aria-labelledby="delete-campaign-title">
+        <DialogTitle id="delete-campaign-title">Permanently delete campaign?</DialogTitle>
+        <DialogContent>{actionError && <Alert severity="error">{actionError}</Alert>}<p><strong>{deleteTarget?.emailId}</strong></p><p>This permanently deletes the campaign, recipient sending records and analytics. This cannot be undone.</p><p>Contacts, contact lists, saved templates and suppression records stay intact. Minimal routing records keep old unsubscribe and button links working.</p></DialogContent>
+        <DialogActions><Button disabled={actionBusy} onClick={() => setDeleteTarget(null)}>Cancel</Button><Button variant="contained" color="error" disabled={actionBusy} onClick={confirmDelete}>{actionBusy ? "Deleting..." : "Delete permanently"}</Button></DialogActions>
+      </Dialog>
       <TestMailDialog open={testOpen} onClose={() => setTestOpen(false)} />
 
-      <Dialog open={open} onClose={() => setOpen(false)} fullWidth>
-        <DialogTitle>Create New Campaign</DialogTitle>
+      <Dialog open={open} onClose={loading ? undefined : () => setOpen(false)} fullWidth>
+        <DialogTitle>{duplicateMode ? "Duplicate campaign" : "Create New Campaign"}</DialogTitle>
         <DialogContent>
           {error && <Alert severity="error">{error}</Alert>}
+          {draftWarning && <Alert severity="warning">{draftWarning}</Alert>}
           <p className="field-hint">Set up your audience and content, then send now or choose a time.</p>
           <h3 className="form-section-title"><span>1</span>Campaign &amp; audience</h3>
           <TextField
@@ -306,7 +421,7 @@ export default function Campaigns() {
               labelId="receiver-list-label"
               label="Receiver List"
               value={selectedList}
-              onChange={(e) => setSelectedList(e.target.value)}
+              onChange={(e) => { setSelectedList(e.target.value); setDraftWarning(""); }}
             >
               {listOptions.map((name) => (
                 <MenuItem key={name} value={name}>
@@ -326,6 +441,7 @@ export default function Campaigns() {
           <TextField
             fullWidth
             label="Redirect URL"
+            helperText="Optional. Overrides all template button URLs. Leave blank to keep their own URLs. Other links and unsubscribe stay unchanged."
             value={redirectUrl}
             onChange={(e) => setRedirectUrl(e.target.value)}
             margin="normal"
@@ -333,7 +449,11 @@ export default function Campaigns() {
 
           <div className="template-field"><p className="field-hint">Email template</p>
             <TemplateDropdown
+              value={selectedTemplateId}
+              onMissing={() => setSelectedTemplateId("")}
               onSelect={(template) => {
+                setSelectedTemplateId(template?._id || "");
+
                 setBody(template?.html || "");
                 setStyle(template?.css || "");
               }}
@@ -377,189 +497,24 @@ export default function Campaigns() {
         </DialogActions>
       </Dialog>
 
-      <div className="toolbar"><label className="search-control"><Search size={17} /><input aria-label="Search campaigns" placeholder="Search campaigns..." value={campaignSearch} onChange={event => setCampaignSearch(event.target.value)} /></label><span className="toolbar-meta">{campaigns.length} {campaigns.length === 1 ? "campaign" : "campaigns"}</span></div>
+      <div className="toolbar"><label className="search-control"><Search size={17} /><input aria-label="Search campaigns" placeholder="Search campaigns..." value={campaignSearch} onChange={event => setCampaignSearch(event.target.value)} /></label><span className="toolbar-meta">{campaigns.length} {campaigns.length === 1 ? "campaign" : "campaigns"} · {selectedCampaigns.length} selected</span>{selectedCampaigns.length > 0 && <Button disabled={bulkBusy} onClick={() => { setSelectedCampaigns([]); setBulkError(""); }}>Clear selection</Button>}</div>
       {campaigns.length === 0 ? <div className="empty-state"><Megaphone size={34} /><h3>Your next connection starts here</h3><p>Create your first campaign, choose a contact list, and make it yours.</p></div> :
-        <div className="surface" style={{ overflowX: "auto" }}><Table className="campaign-table" aria-label="Email campaigns"><TableHead><TableRow><TableCell>Campaign</TableCell><TableCell>Status</TableCell><TableCell align="right">Accepted</TableCell><TableCell align="right">Delivered</TableCell><TableCell align="right">Opens</TableCell><TableCell align="right">Clicks</TableCell><TableCell align="right">Bounces</TableCell><TableCell align="right">Report</TableCell></TableRow></TableHead><TableBody>
-        {[...campaigns].reverse().filter(campaign => campaign.emailId.toLowerCase().includes(campaignSearch.toLowerCase())).map(campaign => <TableRow key={campaign.emailId}>
+        <div className="surface" style={{ overflowX: "auto" }}><Table className="campaign-table" aria-label="Email campaigns"><TableHead><TableRow><TableCell padding="checkbox"><Checkbox inputProps={{ "aria-label":"Select all matching campaigns" }} checked={allMatchingSelected} indeterminate={someMatchingSelected && !allMatchingSelected} disabled={bulkBusy || !visibleCampaigns.length} onChange={event => setSelectedCampaigns(previous => event.target.checked ? [...new Set([...previous,...visibleCampaigns.map(campaign => campaign.emailId)])] : previous.filter(name => !visibleCampaigns.some(campaign => campaign.emailId === name)))} /></TableCell><TableCell>Campaign</TableCell><TableCell>Status</TableCell><TableCell align="right">Accepted</TableCell><TableCell align="right">Delivered</TableCell><TableCell align="right">Opens</TableCell><TableCell align="right">Clicks</TableCell><TableCell align="right">Bounces</TableCell><TableCell align="right">Report</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead><TableBody>
+        {visibleCampaigns.map(campaign => <TableRow key={campaign.emailId}>
+          <TableCell padding="checkbox"><Checkbox inputProps={{ "aria-label":"Select campaign " + campaign.emailId }} checked={selectedCampaigns.includes(campaign.emailId)} disabled={bulkBusy} onChange={event => setSelectedCampaigns(previous => event.target.checked ? [...new Set([...previous,campaign.emailId])] : previous.filter(name => name !== campaign.emailId))} /></TableCell>
           <TableCell><span className="campaign-name">{campaign.emailId}</span><span className="campaign-date">Created {formatDate(campaign.lastActivity)}</span></TableCell>
-          <TableCell><span className={"status-badge status-" + campaign.status}>{statusLabel(campaign.status)}</span><div className="campaign-progress"><CampaignProgress emailId={campaign.emailId} /></div></TableCell>
+          <TableCell><span className={"status-badge status-" + campaign.status}>{statusLabel(campaign.status)}</span><div className="campaign-progress"><CampaignProgress emailId={campaign.emailId} campaignStatus={campaign.status} visible={pageVisible} /></div></TableCell>
           <TableCell align="right"><span className="metric-value">{campaign.totalSent ?? 0}</span></TableCell>
           <TableCell align="right">{campaign.deliveredCount ?? 0}</TableCell>
           <TableCell align="right">{campaign.totalOpens ?? 0}</TableCell><TableCell align="right">{campaign.totalClicks ?? 0}</TableCell>
           <TableCell align="right">{(campaign.hardBounceCount || 0) + (campaign.softBounceCount || 0)}</TableCell>
           <TableCell align="right"><Button variant="outlined" size="small" onClick={() => openAnalytics(campaign.emailId)}>View Details</Button></TableCell>
+          <TableCell align="right"><IconButton aria-label={"Actions for " + campaign.emailId} aria-haspopup="menu" onClick={event => { setActionError(""); setActionMenu({ anchor:event.currentTarget, campaign }); }} disabled={actionBusy || bulkBusy}><MoreVertical size={19} /></IconButton></TableCell>
         </TableRow>)}
-        {!campaigns.some(campaign => campaign.emailId.toLowerCase().includes(campaignSearch.toLowerCase())) && <TableRow><TableCell colSpan={8}>No campaigns match your search.</TableCell></TableRow>}
+        {!campaigns.some(campaign => campaign.emailId.toLowerCase().includes(campaignSearch.toLowerCase())) && <TableRow><TableCell colSpan={10}>No campaigns match your search.</TableCell></TableRow>}
         </TableBody></Table></div>}
 
-      <Dialog open={analyticsOpen} onClose={() => setAnalyticsOpen(false)} fullWidth maxWidth="xl">
-        <DialogTitle>Campaign Analytics</DialogTitle>
-        <DialogContent>
-          <Tabs value={analyticsTab} onChange={(_, value) => setAnalyticsTab(value)} variant="scrollable" scrollButtons="auto" aria-label="Campaign analytics tabs" sx={{ mb: 3 }}>
-            {['Overview', 'Deliverability', 'Opens', 'Clicks', 'Unsubscribes', 'Contact details'].map((label, index) => (
-              <Tab key={label} label={label} id={'analytics-tab-' + index} aria-controls={'analytics-panel-' + index} />
-            ))}
-          </Tabs>
-          <Box role="tabpanel" id={'analytics-panel-' + analyticsTab} aria-labelledby={'analytics-tab-' + analyticsTab}>
-          {campaignSummary && analyticsTab < 5 && (
-            <Box mb={3}>
-              <Grid container spacing={2}>
-                {Object.entries((() => {
-                  const c = campaignSummary;
-                  const percent = (value) => (Number(value) || 0).toFixed(2) + '%';
-                  const delivery = { Delivered: c.deliveredCount, 'Delivery rate': percent(c.deliveryRate) };
-                  const opens = { Opens: c.uniqueOpens, 'Open rate': percent(c.openRate), 'Total opens': c.totalOpens };
-                  const clicks = { Clicks: c.uniqueClicks, 'Click rate': percent(c.clickRate), 'Total clicks': c.totalClicks };
-                  const unsubscribe = { Unsubscribed: c.unsubscribeCount, 'Unsubscribe rate': percent(c.unsubscribeRate) };
-                  return [
-                    { Campaign: c.emailId, Status: statusLabel(c.status), Subject: c.subject || 'N/A',
-                      Sender: [c.senderName, c.senderEmail].filter(Boolean).join(' · ') || 'N/A',
-                      'Contact list': c.listName || 'N/A', 'Total recipients': c.totalRecipients,
-                      Created: formatDate(c.createdAt || c.lastActivity), Scheduled: formatDate(c.scheduleTime), Completed: formatDate(c.completedAt),
-                      'Sent to': c.totalSent, ...delivery, ...opens, ...clicks, ...unsubscribe },
-                    { 'Sent to': c.totalSent, 'Accepted by provider': c.totalSent, Attempted: c.attemptedCount,
-                      Processed: c.processedCount, ...delivery, 'Soft bounce': c.softBounceCount, 'Hard bounce': c.hardBounceCount,
-                      'Bounce rate': percent(c.bounceRate), 'Deferred (current)': c.deferredCount, Dropped: c.droppedCount,
-                      'Spam reports': c.spamReportCount, Blocked: c.blockedCount, 'Permanent message blocks': c.permanentBlockCount,
-                      'Unclassified failures': c.unclassifiedBounceCount, 'Ever deferred': c.everDeferredCount,
-                      'Ever soft bounced': c.everSoftBounceCount },
-                    { ...opens, 'Privacy proxy opens': c.machineOpenCount }, clicks, unsubscribe
-                  ][analyticsTab];
-                })()).map(([label, value]) => (
-                  <Grid item xs={12} sm={6} md={3} key={label}>
-                    <Paper variant="outlined" sx={{ p: 2, height: '100%', overflowWrap: 'anywhere' }}>
-                      <Typography variant="body2" color="text.secondary">{label}</Typography>
-                      <Typography variant="h6">{value ?? 0}</Typography>
-                    </Paper>
-                  </Grid>
-                ))}
-              </Grid>
-              <Typography variant="body2" color="text.secondary" sx={{ mt: 3 }}>
-                Sent to counts emails accepted by the provider. All rates use this count as the denominator.
-                Opens and clicks count unique recipients; total opens and total clicks include repeat activity.
-              </Typography>
-            </Box>
-          )}
-          <Alert severity="info" sx={{ mb: 2 }}>
-            Opens can include privacy proxies and automated scans. Accepted means the provider accepted the request;
-            delivered means the recipient server accepted the email. Completed means campaign submissions finished.
-            Deferred and soft bounce counts show current outcomes; historical counts include recovered deliveries.
-            Location is approximate network information and may belong to a proxy or scanner. Device/browser/OS are inferred from available user-agent data.
-            Complaints and opt-outs can overlap delivery; do not add them to final delivery outcomes.
-          </Alert>
-          {analyticsTab === 5 && <Box maxHeight="500px" overflow="auto">
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell>Campaign</TableCell>
-                  <TableCell>Email</TableCell>
-                  <TableCell>Last activity</TableCell>
-                  <TableCell>Delivery status</TableCell>
-                  <TableCell>Notes</TableCell>
-                  <TableCell>Bounced</TableCell>
-                  <TableCell>IP</TableCell>
-                  <TableCell>City</TableCell>
-                  <TableCell>Region</TableCell>
-                  <TableCell>Country</TableCell>
-                  <TableCell>ISP / organization</TableCell>
-                  <TableCell>ASN</TableCell>
-                  <TableCell>Traffic / location status</TableCell>
-                  <TableCell>User-Agent</TableCell>
-                  <TableCell>Device</TableCell>
-                  <TableCell>Browser</TableCell>
-                  <TableCell>OS</TableCell>
-                  <TableCell>Click count</TableCell>
-                  <TableCell>Open count</TableCell>
-                  <TableCell>Send At</TableCell>
-                  <TableCell>Last Open</TableCell>
-                  <TableCell>Processed At</TableCell>
-                  <TableCell>Clicked URL</TableCell>
-                  <TableCell>Campaign ID</TableCell>
-                  <TableCell>Last Click</TableCell>
-                  <TableCell>Unsubscribed</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {dialogData.map((row, i) => (
-                  <TableRow key={i}>
-                    <TableCell>{row.emailId}</TableCell>
-                    <TableCell>{row.recipientId || row.recipient}</TableCell>
-                    <TableCell>{formatDate([row.sendAt, row.processedAt, row.lastDeliveryEventAt, row.lastOpen, row.lastClick, row.lastEngagementAt].filter(value => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0])}</TableCell>
-                    <TableCell>{statusLabel(row.deliveryStatus || row.status)}</TableCell>
-                    <TableCell>{[row.deliveryReason, row.smtpStatus, row.error].filter(Boolean).join(" · ") || "?"}</TableCell>
 
-                    <TableCell
-                      sx={{
-                        color:
-                          row.bounceStatus === "hard"
-                            ? "red"
-                            : row.bounceStatus === "soft"
-                              ? "orange"
-                              : row.bounceStatus === "no"
-                                ? "green"
-                                : row.bounceStatus === "dnd"
-                                  ? "blue"
-                                  : "grey",
-                        fontWeight: "bold",
-                      }}
-                    >
-                      {row.bounceStatus
-                        ? row.bounceStatus.charAt(0).toUpperCase() + row.bounceStatus.slice(1) // pretty-print
-                        : "NA"}
-                    </TableCell>
-
-                    <TableCell>{row.ip}</TableCell>
-                    <TableCell>{row.city}</TableCell>
-                    <TableCell>{row.region}</TableCell>
-                    <TableCell>{row.country}</TableCell>
-                    <TableCell>{row.organization || "N/A"}</TableCell>
-                    <TableCell>{row.asn || "N/A"}</TableCell>
-                    <TableCell>{row.trafficType || "unknown"} / {row.geoStatus || "not_provided"}</TableCell>
-                    <TableCell sx={{ maxWidth: 260, overflowWrap: "anywhere" }}>{row.userAgent || "N/A"}</TableCell>
-                    <TableCell>{row.device}</TableCell>
-                    <TableCell>{row.browser}</TableCell>
-                    <TableCell>{row.os}</TableCell>
-                    <TableCell>{row.totalClick}</TableCell>
-                    <TableCell>{row.totalOpen}</TableCell>
-                    <TableCell>{formatDate(row.sendAt)}</TableCell>
-                    <TableCell>{formatDate(row.lastOpen)}</TableCell>
-                    <TableCell>{formatDate(row.processedAt)}</TableCell>
-                    <TableCell sx={{ maxWidth: 260, overflowWrap: "anywhere" }}>{row.clickedUrl || "N/A"}</TableCell>
-                    <TableCell>{row.campaignId || "N/A"}</TableCell>
-                    <TableCell>{formatDate(row.lastClick)}</TableCell>
-                    <TableCell
-                      sx={{
-                        color: row.unsubscribe ? "red" : "green",
-                        fontWeight: "bold",
-                      }}
-                    >
-                      {row.unsubscribe ? "Yes" : "No"}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </Box>}
-          </Box>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setAnalyticsOpen(false)}>Close</Button>
-
-          <Button
-            variant="contained"
-            disabled={!campaignSummary}
-            onClick={async () => {
-              try {
-                await downloadCampaignCsv(campaignSummary.emailId);
-              } catch (error) {
-                setError(getErrorMessage(error));
-              }
-            }}
-          >
-            Download CSV
-          </Button>
-        </DialogActions>
-      </Dialog>
     </Box>
   );
 }
