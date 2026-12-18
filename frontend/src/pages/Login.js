@@ -46,7 +46,7 @@ const Login = ({ onLogin }) => {
   return (
     <div className="login-page">
       <div className="login-layout">
-      <aside className="login-story"><div className="login-brand">TrueBlaster.</div><div><h2>Good emails.<br />Better connections.</h2><p>Bring your audience together. Create thoughtful campaigns and see how every message performs.</p></div><div className="login-story-note"><span />Your next campaign starts here.</div></aside>
+      <aside className="login-story"><div className="login-brand">TrueBlastr.</div><div><h2>Good emails.<br />Better connections.</h2><p>Bring your audience together. Create thoughtful campaigns and see how every message performs.</p></div><div className="login-story-note"><span />Your next campaign starts here.</div></aside>
       <form className="login-box" onSubmit={submit}>
         <h1>{isSignup ? "Let’s get started" : "Welcome back"}</h1>
         <p className="subtitle">{isSignup ? "Create your account" : "Log in to your account"}</p>
@@ -118,7 +118,7 @@ const Login = ({ onLogin }) => {
           {isSubmitting ? "Please wait..." : isSignup ? "Sign up" : "Log in"}
         </button>
         <p>
-          {isSignup ? "Already have an account? " : "New to TrueBlaster? "}
+          {isSignup ? "Already have an account? " : "New to TrueBlastr? "}
           <button
             className="auth-switch"
             type="button"

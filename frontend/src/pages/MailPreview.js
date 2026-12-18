@@ -110,7 +110,7 @@ export default function MailPreview() {
 
   return (
     <div className="page">
-      <PageHeader title="Email templates" section="Marketing" description="Start with a design, make it yours, and use it in your next campaign." actions={<><Button component="label" variant="outlined" startIcon={<Upload size={17} />} disabled={busy}>Upload HTML<input aria-label="Upload HTML template" type="file" accept=".html,.htm,text/html" hidden onChange={importHtml} /></Button><Button variant="contained" startIcon={<Plus size={17} />} onClick={() => openDialog("create")}>Create New Template</Button></>} />
+      <PageHeader title="Email templates" section="Marketing" description="Start with a design, make it yours, and use it in your next campaign." actions={<><Button component="label" variant="outlined" startIcon={<Upload size={17} />} disabled={busy}>Upload HTML<input aria-label="Upload HTML template" type="file" accept=".html,.htm,text/html" hidden onChange={importHtml} /></Button><Button variant="contained" startIcon={<Plus size={17} />} onClick={() => openDialog("create")}>Create template</Button></>} />
       {error && !dialog && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       <div className="toolbar">
         <label className="search-control"><Search size={17} /><input aria-label="Search templates" placeholder="Search templates..." value={search} onChange={event => setSearch(event.target.value)} />{search && <button aria-label="Clear template search" onClick={() => setSearch("")}><X size={15} /></button>}</label>
@@ -120,7 +120,7 @@ export default function MailPreview() {
         {filtered.map(template => <article key={template._id} className="template-card">
           <div className="template-preview"><iframe title={"Preview: " + template.name} sandbox="" tabIndex={-1} srcDoc={previewDocument(template.html || "", template.css || "")} /></div>
           <div className="template-card-content">
-            <h3>{template.name || "Untitled Template"}</h3><p>Workspace email template</p>
+            <h3>{template.name || "Untitled template"}</h3><p>Workspace email template</p>
             <div className="template-card-actions"><Button size="small" variant="outlined" onClick={() => { setError(""); setEditing(template); }}>Edit template</Button><Button size="small" className="template-more" aria-label={"More actions for " + template.name} aria-haspopup="menu" onClick={event => setMenu({ anchor: event.currentTarget, template })}><MoreHorizontal size={18} /></Button></div>
           </div>
         </article>)}

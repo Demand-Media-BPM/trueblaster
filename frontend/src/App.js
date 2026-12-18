@@ -132,7 +132,7 @@ const App = () => {
       <div className="app-container">
         <a className="skip-link" href="#main-content">Skip to content</a>
         <aside className="sidebar" aria-label="Main navigation">
-          <div className="brand"><span className="brand-mark"><Send size={20} strokeWidth={2.2} /></span><span>TrueBlaster<span className="brand-dot">.</span></span></div>
+          <div className="brand"><span className="brand-mark"><Send size={20} strokeWidth={2.2} /></span><span>TrueBlastr<span className="brand-dot">.</span></span></div>
           <nav className="nav-links" aria-label="Workspace">
             <p className="nav-group-label">Marketing</p>
             <NavLink to="/campaigns" className={({ isActive }) => isActive ? "active" : ""}><Megaphone size={19} /><span>Campaigns</span></NavLink>

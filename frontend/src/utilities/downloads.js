@@ -37,7 +37,7 @@ export async function downloadBulkCampaignReports(emailIds, { signal } = {}) {
   const blob = await response.blob();
   if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
   if (!blob.size) throw new Error("The Excel report is empty. Please try again.");
-  const filename = response.headers.get("Content-Disposition")?.match(/filename="?([^";]+)"?/i)?.[1] || "trueblaster_reports.xlsx";
+  const filename = response.headers.get("Content-Disposition")?.match(/filename="?([^";]+)"?/i)?.[1] || "trueblastr_reports.xlsx";
   const url = window.URL.createObjectURL(blob), link = document.createElement("a");
   try {
     link.href = url; link.download = filename.replace(/[\\/:*?"<>|]/g,"_"); document.body.appendChild(link); link.click();

@@ -1,6 +1,6 @@
 import { previewDocument } from './templateContent';
 
-// Never load TrueBlaster/SendGrid pixels while showing an on-screen campaign copy.
+// Never load TrueBlastr/SendGrid pixels while showing an on-screen campaign copy.
 export function campaignPreviewDocument(html) {
   const document = new DOMParser().parseFromString(html || '', 'text/html');
   document.querySelectorAll('img').forEach(image => {

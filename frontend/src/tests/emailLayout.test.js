@@ -25,12 +25,12 @@ test("existing body blocks become independent without losing footer content or i
 test("centring one button changes only its own container and gives vertical positioning height", () => {
   const button = descendants(editor.getWrapper(), item => item.get("tagName") === "a")[0];
   const paragraph = descendants(editor.getWrapper(), item => item.get("tagName") === "p")[0];
-  const neighbourCell = blockCell(context(editor, paragraph).block);
+  const neighborCell = blockCell(context(editor, paragraph).block);
   align(editor, button, "center", "middle");
   const buttonCell = blockCell(context(editor, button).block);
   expect(buttonCell.getAttributes()).toMatchObject({ align: "center", valign: "middle", height: "160" });
   expect(buttonCell.getStyle()).toMatchObject({ "text-align": "center", "vertical-align": "middle", height: "160px" });
-  expect(neighbourCell.getStyle()["text-align"]).toBe("left");
+  expect(neighborCell.getStyle()["text-align"]).toBe("left");
   setDimension(editor, button, "padding-top", "24");
   expect(buttonCell.getStyle()["padding-top"]).toBe("24px");
   setDimension(editor, button, "height", "");

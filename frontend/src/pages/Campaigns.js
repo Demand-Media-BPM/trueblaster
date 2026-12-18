@@ -362,7 +362,7 @@ export default function Campaigns() {
           {statusText}
         </Alert>
       )}
-      <PageHeader title="Email campaigns" section="Marketing" description="Create meaningful messages. Keep an eye on every send." actions={<><Button variant="outlined" startIcon={<Download size={16} />} onClick={exportSelected} disabled={!selectedCampaigns.length || bulkBusy || selectedCampaigns.length > 500}>{bulkBusy ? "Preparing Excel..." : "Export reports (" + selectedCampaigns.length + ")"}</Button><Button variant="outlined" startIcon={<Mail size={16} />} onClick={() => setTestOpen(true)}>Send Test Mail</Button><Button variant="contained" startIcon={<Plus size={17} />} onClick={openCreate}>Create Campaign</Button></>} />
+      <PageHeader title="Email campaigns" section="Marketing" description="Create meaningful messages. Keep an eye on every send." actions={<><Button variant="outlined" startIcon={<Download size={16} />} onClick={exportSelected} disabled={!selectedCampaigns.length || bulkBusy || selectedCampaigns.length > 500}>{bulkBusy ? "Preparing Excel..." : "Export reports (" + selectedCampaigns.length + ")"}</Button><Button variant="outlined" startIcon={<Mail size={16} />} onClick={() => setTestOpen(true)}>Send test email</Button><Button variant="contained" startIcon={<Plus size={17} />} onClick={openCreate}>Create campaign</Button></>} />
 
       {loading && (
         <Alert severity="info" sx={{ mb: 2 }}>
@@ -391,16 +391,16 @@ export default function Campaigns() {
           <h3 className="form-section-title"><span>1</span>Campaign &amp; audience</h3>
           <TextField
             fullWidth
-            label="Campaign Name"
+            label="Campaign name"
             value={campaignName}
             onChange={(e) => setCampaignName(e.target.value)}
             margin="normal"
           />
           <FormControl fullWidth margin="normal">
-            <InputLabel id="receiver-list-label">Receiver List</InputLabel>
+            <InputLabel id="receiver-list-label">Contact list</InputLabel>
             <Select
               labelId="receiver-list-label"
-              label="Receiver List"
+              label="Contact list"
               value={selectedList}
               onChange={(e) => { setSelectedList(e.target.value); setDraftWarning(""); }}
             >
@@ -458,7 +458,7 @@ export default function Campaigns() {
         <DialogActions>
           <Button onClick={() => setOpen(false)}>Cancel</Button>
 
-          {/* Send Now (force immediate send) */}
+          {/* Send now (force immediate send) */}
           <Button
             variant="contained"
             color="success"
@@ -468,7 +468,7 @@ export default function Campaigns() {
             }}
             disabled={loading || mailReady !== true}
           >
-            Send Now
+            Send now
           </Button>
 
           {/* Schedule (respects selected date/time) */}
@@ -490,7 +490,7 @@ export default function Campaigns() {
           <TableCell align="right">{campaign.deliveredCount ?? 0}</TableCell>
           <TableCell align="right">{campaign.totalOpens ?? 0}</TableCell><TableCell align="right">{campaign.totalClicks ?? 0}</TableCell>
           <TableCell align="right">{(campaign.hardBounceCount || 0) + (campaign.softBounceCount || 0)}</TableCell>
-          <TableCell align="right"><Button variant="outlined" size="small" onClick={() => openAnalytics(campaign.emailId)}>View Details</Button></TableCell>
+          <TableCell align="right"><Button variant="outlined" size="small" onClick={() => openAnalytics(campaign.emailId)}>View details</Button></TableCell>
           <TableCell align="right"><IconButton aria-label={"Actions for " + campaign.emailId} aria-haspopup="menu" onClick={event => { setActionError(""); setActionMenu({ anchor:event.currentTarget, campaign }); }} disabled={actionBusy || bulkBusy}><MoreVertical size={19} /></IconButton></TableCell>
         </TableRow>)}
         {!campaigns.length && !listError && total !== null && <TableRow><TableCell colSpan={10}>No campaigns match your search.</TableCell></TableRow>}

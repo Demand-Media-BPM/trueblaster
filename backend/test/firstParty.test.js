@@ -167,17 +167,17 @@ test("raw and filtered views retain scanners/proxies separately and CSV respects
   const text=await csv.text(), xlsx=require("xlsx");
   const book=xlsx.read(text,{type:"string",raw:true});
   const grid=xlsx.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{header:1,raw:true});
-  const headers=["Campaign","Email","Delivery status","Bounced","Unsubscribed","Send At","Last activity","Open count","Click count","Last Open","Last Click","IP","City","Region","Country","Device","Browser","OS","ProcessedAt","ClickedURL"];
+  const headers=["Campaign","Email","Delivery status","Bounced","Unsubscribed","Sent at","Last activity","Open count","Click count","Last opened","Last clicked","IP","City","Region","Country","Device","Browser","OS","Processed at","Clicked URL"];
   assert.deepEqual(grid[0],headers);
   const records=grid.slice(1).map(row=>Object.fromEntries(headers.map((key,index)=>[key,row[index]])));
   const exported=records.find(row=>row.Email===f.recipient.email);
   assert.equal(Number(exported["Open count"]),1);assert.equal(Number(exported["Click count"]),1);
-  assert.equal(exported.Campaign,f.campaign.name);assert(exported.ClickedURL.startsWith('https://'));
-  assert(exported['Last Open'].endsWith('Z'));assert(exported['Last activity'].endsWith('Z'));
+  assert.equal(exported.Campaign,f.campaign.name);assert(exported['Clicked URL'].startsWith('https://'));
+  assert(exported['Last opened'].endsWith('Z'));assert(exported['Last activity'].endsWith('Z'));
   const zero=records.find(row=>row.Email==='unopened-export@example.com');
   assert.equal(Number(zero['Open count']),0);assert.equal(Number(zero['Click count']),0);
   assert.equal(zero['Delivery status'],'Pending');assert.equal(zero.Unsubscribed,'No');
-  assert.equal(zero.IP,'NA');assert.equal(zero['Send At'],'NA');assert.equal(zero.ProcessedAt,'NA');
+  assert.equal(zero.IP,'NA');assert.equal(zero['Sent at'],'NA');assert.equal(zero['Processed at'],'NA');
   assert.equal(await Event.countDocuments({ campaignId: f.campaign._id, type: "open" }), 4);
 });
 test("pixel and redirect requests do not wait for a blocked IPinfo lookup; enrichment resumes from MongoDB", async () => {

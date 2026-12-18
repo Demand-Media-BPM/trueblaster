@@ -50,7 +50,7 @@ test('one recipient downloads a PNG with campaign metadata and a safe filename',
   expect(result).toEqual({pages:1,format:'PNG'});
   expect(URL.createObjectURL.mock.calls[0][0].type).toBe('image/png');
   expect(click).toHaveBeenCalledTimes(1);
-  expect(click.mock.instances[0].download).toMatch(/^trueblaster_Client_campaign_person_example_com_.*\.png$/);
+  expect(click.mock.instances[0].download).toMatch(/^trueblastr_Client_campaign_person_example_com_.*\.png$/);
   expect(context.fillText.mock.calls.some(([text])=>text.includes('Filtered estimates'))).toBe(true);
   expect(contactEmail(report.rows[0])).toBe(row.recipient);
 });

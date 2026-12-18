@@ -822,7 +822,7 @@ test('campaign duplicate drafts and permanent deletion preserve isolation, worke
   const missing=await request('/api/campaign/duplicate-campaign?emailId=Actions%20original_copy',{token});assert.equal(missing.body.listName,'');assert(missing.body.warning);
 });
 
-test('bulk workbook contains ordered styled campaign sections, approved columns and blank separators',async()=>{
+test('bulk workbook contains one continuous table, authenticated exporter metadata and common filters',async()=>{
   const ExcelJS=require('exceljs');
   const owner=await createWorkspace({name:'Bulk reports',slug:'bulk-reports',firstName:'Bulk',lastName:'Owner',email:'bulk-owner@example.com',password:'test-password'});
   const token=(await request('/login',{method:'POST',body:{email:'bulk-owner@example.com',password:'test-password'}})).body.token;
@@ -837,20 +837,29 @@ test('bulk workbook contains ordered styled campaign sections, approved columns 
   await models.CampaignEvent.create({workspaceId:owner._id,campaignId:legacy._id,recipientId:legacyRecipient._id,type:'click',provider:'sendgrid',dedupeKey:'legacy-bulk-fixture',occurredAt:sent,userAgent:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36',url:'https://example.com/legacy'});
   const before={campaigns:await models.Campaign.countDocuments(),recipients:await models.CampaignRecipient.countDocuments(),events:await models.CampaignEvent.countDocuments()};
   const post=body=>fetch(base+'/api/campaign/bulk-report',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const response=await post({emailIds:[b.name,a.name,empty.name]});
+  const response=await post({emailIds:[b.name,a.name,empty.name],exportedBy:'Spoofed name',email:'spoofed@example.com'});
   assert.equal(response.status,200);assert(response.headers.get('content-type').includes('spreadsheetml.sheet'));
   const buffer=Buffer.from(await response.arrayBuffer());assert.equal(buffer.subarray(0,2).toString(),'PK');
   const workbook=new ExcelJS.Workbook();await workbook.xlsx.load(buffer);assert.equal(workbook.worksheets.length,1);
-  const sheet=workbook.worksheets[0];assert.equal(sheet.name,'Campaign reports');assert.equal(sheet.getCell('A2').value,'Exported at (UTC)');assert(Number.isFinite(Date.parse(sheet.getCell('B2').value)));
-  const fields=['Campaign','Email','Delivery status','Bounced','Unsubscribed','Send At','Last activity','Open count','Click count','Last Open','Last Click','IP','City','Region','Country','Device','Browser','OS','ProcessedAt','ClickedURL'];
-  assert(sheet.getCell('A4').value.startsWith(b.name));assert.equal(sheet.getCell('A4').font.bold,true);
-  assert.deepEqual(sheet.getRow(5).values.slice(1),fields);assert.equal(sheet.getCell('A5').font.bold,true);
-  assert.equal(sheet.getCell('A6').value,b.name);assert.equal(sheet.getCell('A6').type,ExcelJS.ValueType.String);
-  assert.equal(sheet.getCell('B6').value,'beta@example.com');assert.equal(sheet.getCell('C6').value,'Delivered');assert.equal(sheet.getCell('D6').value,'No');assert.equal(sheet.getCell('E6').value,'No');
-  assert.equal(sheet.getCell('H6').value,0);assert.equal(sheet.getCell('I6').value,0);assert.equal(sheet.getCell('L6').value,'NA');assert.equal(sheet.getCell('S6').value,new Date(sent.getTime()+123).toISOString());assert.equal(sheet.getCell('G6').value,new Date(sent.getTime()+123).toISOString());assert.equal(sheet.getCell('T6').value,'NA');
-  assert.equal(sheet.getRow(7).hasValues,false);assert(sheet.getCell('A8').value.startsWith(a.name));assert.deepEqual(sheet.getRow(9).values.slice(1),fields);
-  assert.equal(sheet.getRow(11).hasValues,false);assert(sheet.getCell('A12').value.startsWith(empty.name));assert.equal(sheet.getCell('A14').value,'No recipient records');
-  assert.equal(sheet.getColumn(20).width,60);assert.equal(sheet.getCell('T6').alignment.wrapText,true);
+  const sheet=workbook.worksheets[0];assert.equal(sheet.name,'Campaign reports');
+  assert.equal(sheet.getCell('A2').value,'Exported by');assert.equal(sheet.getCell('B2').value,'Bulk Owner');
+  assert.equal(sheet.getCell('A3').value,'Account email');assert.equal(sheet.getCell('B3').value,'bulk-owner@example.com');
+  assert.equal(workbook.creator,'Bulk Owner');assert(!JSON.stringify(sheet.getSheetValues()).includes('spoofed@example.com'));
+  assert.equal(sheet.getCell('A4').value,'Exported at (UTC)');assert(Number.isFinite(Date.parse(sheet.getCell('B4').value)));
+  assert.equal(sheet.getCell('A5').value,'No recipient records');assert.equal(sheet.getCell('B5').value,empty.name);
+  const fields=['Campaign','Email','Delivery status','Bounced','Unsubscribed','Sent at','Last activity','Open count','Click count','Last opened','Last clicked','IP','City','Region','Country','Device','Browser','OS','Processed at','Clicked URL'];
+  assert.deepEqual(sheet.getRow(6).values.slice(1),fields);assert.equal(sheet.getCell('A6').font.bold,true);
+  assert.equal(sheet.getCell('A7').value,b.name);assert.equal(sheet.getCell('A7').type,ExcelJS.ValueType.String);
+  assert.equal(sheet.getCell('B7').value,'beta@example.com');assert.equal(sheet.getCell('C7').value,'Delivered');assert.equal(sheet.getCell('D7').value,'No');assert.equal(sheet.getCell('E7').value,'No');
+  assert.equal(sheet.getCell('H7').value,0);assert.equal(sheet.getCell('I7').value,0);assert.equal(sheet.getCell('L7').value,'NA');assert.equal(sheet.getCell('S7').value,new Date(sent.getTime()+123).toISOString());assert.equal(sheet.getCell('G7').value,new Date(sent.getTime()+123).toISOString());assert.equal(sheet.getCell('T7').value,'NA');
+  assert.equal(sheet.getCell('A8').value,a.name);assert.equal(sheet.getCell('B8').value,'alpha@example.com');
+  assert.equal(sheet.rowCount,8);for(let row=1;row<=sheet.rowCount;row++)assert(sheet.getRow(row).hasValues,'No blank rows');
+  assert.equal(sheet.getSheetValues().filter(row=>row?.[1]==='Campaign').length,1);
+  assert.equal(sheet.views[0].ySplit,6);assert.equal(sheet.autoFilter,'A6:T8');
+  assert.equal(sheet.getColumn(20).width,60);assert.equal(sheet.getCell('T7').alignment.wrapText,true);
+  const emptyResponse=await post({emailIds:[empty.name]});assert.equal(emptyResponse.status,200);
+  const emptyBook=new ExcelJS.Workbook();await emptyBook.xlsx.load(Buffer.from(await emptyResponse.arrayBuffer()));
+  assert.equal(emptyBook.worksheets[0].getCell('B5').value,empty.name);assert.equal(emptyBook.worksheets[0].rowCount,6);
   const legacyResponse=await post({emailIds:[legacy.name]});assert.equal(legacyResponse.status,200);
   const legacyBook=new ExcelJS.Workbook();await legacyBook.xlsx.load(Buffer.from(await legacyResponse.arrayBuffer()));
   assert.equal(legacyBook.worksheets[0].getCell('I6').value,1);

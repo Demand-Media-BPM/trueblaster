@@ -334,7 +334,7 @@ function buildPayload(campaign, recipient, test = false) {
   const snapshot = typeof campaign.toObject === "function" ? campaign.toObject() : campaign;
   const payload = {
     personalizations: [{ to: [{ email: recipient.email }], custom_args }],
-    from: { email: senderEmail, name: campaign.senderName || process.env.FROM_NAME || "TrueBlaster" },
+    from: { email: senderEmail, name: campaign.senderName || process.env.FROM_NAME || "TrueBlastr" },
     reply_to: { email: normalizeEmail(campaign.replyTo || process.env.REPLY_TO_EMAIL || senderEmail) },
     subject: campaign.subject,
     content: [{ type: "text/html", value: render({ ...snapshot, provider: "sendgrid" }, recipient, test) }],

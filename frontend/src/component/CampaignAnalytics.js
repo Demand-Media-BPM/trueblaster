@@ -121,12 +121,12 @@ export default function CampaignAnalytics({ summary: c, rows, onClose, onExport,
                   <TableCell>Delivery status</TableCell>
                   <TableCell>Bounced</TableCell>
                   <TableCell>Unsubscribed</TableCell>
-                  <TableCell>Send At</TableCell>
+                  <TableCell>Sent at</TableCell>
                   <TableCell>Last activity</TableCell>
                   <TableCell>Open count</TableCell>
                   <TableCell>Click count</TableCell>
-                  <TableCell>Last Open</TableCell>
-                  <TableCell>Last Click</TableCell>
+                  <TableCell>Last opened</TableCell>
+                  <TableCell>Last clicked</TableCell>
                   <TableCell>IP</TableCell>
                   <TableCell>City</TableCell>
                   <TableCell>Region</TableCell>

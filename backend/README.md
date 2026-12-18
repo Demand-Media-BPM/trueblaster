@@ -1,6 +1,6 @@
 First-party tracking update (2 December 2026): new campaigns use the existing backend pixel/redirect routes and live analytics stream. See [the implementation report and manual testing checklist](SENDGRID.md#first-party-tracking-implementation-report--2-december-2026). No new environment variables are required.
 
-# TrueBlaster backend
+# TrueBlastr backend
 
 20 November: shared Atlas `trueblaster` is explicitly enabled locally with `ALLOW_PRODUCTION_DATABASE_LOCAL=true` in development. The worker stays off and local startup skips automatic index creation and metadata cleanup. Local UI changes affect the production database.
 
@@ -111,11 +111,11 @@ DELETE /api/campaign/campaign accepts {emailId}. Within a transaction it removes
 
 Minimal campaign_link_routes remain only for recipients with send evidence. These contain recipient/campaign/workspace identifiers, email, project/attempt/tracking version information and the legacy redirect destination. They contain no campaign content, contact names, IP/device metadata or analytics. They keep old unsubscribe links functional and signed clicks redirecting without recording activity after deletion. Existing contacts, lists, templates and suppression records are preserved. No new environment configuration is required.
 
-Campaign CSV exports contain exactly 20 columns: Campaign, Email, Delivery status, Bounced, Unsubscribed, Send At, Last activity, Open count, Click count, Last Open, Last Click, IP, City, Region, Country, Device, Browser, OS, ProcessedAt and ClickedURL. Missing values use NA, zero counts stay zero, and statuses match the contact-detail labels. Timestamps are ISO 8601 UTC for consistent sharing. The export continues to use the selected analytics view and authenticated workspace scope, with spreadsheet formula protection.
+Campaign CSV exports contain exactly 20 columns: Campaign, Email, Delivery status, Bounced, Unsubscribed, Sent at, Last activity, Open count, Click count, Last opened, Last clicked, IP, City, Region, Country, Device, Browser, OS, ProcessedAt and ClickedURL. Missing values use NA, zero counts stay zero, and statuses match the contact-detail labels. Timestamps are ISO 8601 UTC for consistent sharing. The export continues to use the selected analytics view and authenticated workspace scope, with spreadsheet formula protection.
 
 ## Bulk report workbook
 
-POST /api/campaign/bulk-report accepts {emailIds:[campaignName,...]} with 1 to 500 distinct names in the requested order. All selected campaigns are validated against the authenticated workspace before generation and checked again before download. The controller shares its 20-column formatter with the single-campaign CSV endpoint. It generates one styled ExcelJS worksheet, with repeated headers, one blank separator row, explicit empty-campaign sections and a UTC exported-at timestamp. Plain strings are written as string cells, never formulas.
+POST /api/campaign/bulk-report accepts {emailIds:[campaignName,...]} with 1 to 500 distinct names in the requested order. All selected campaigns are validated against the authenticated workspace before generation and checked again before download. The controller shares its 20-column formatter with the single-campaign CSV endpoint. It generates one continuous styled ExcelJS table with one shared header, no separator rows, and campaign names in the Campaign column. Metadata above the table identifies the authenticated exporting user, account email and UTC export time; empty campaigns are listed in notes above the header. The common header is frozen and has Excel filters. Plain strings are written as string cells, never formulas.
 
 ExcelJS 4.4.0 is a backend dependency; run npm install (or npm ci with the lockfile) after updating this checkout. No environment variables are added. Workbooks stream to a uniquely owned system temporary directory rather than accumulating all campaign rows in memory. The completed file is sent only after generation succeeds; temporary files are removed after completion, errors or disconnects. Both estimated and actual worksheet row counts are checked against Excel's single-sheet limit. The endpoint does not mutate campaign data or send email. Existing CSV exports remain available.
 

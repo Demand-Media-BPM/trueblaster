@@ -293,8 +293,8 @@ async function markBounce(req, res) {
   res.json({ success: true });
 }
 
-const REPORT_FIELDS = ["Campaign", "Email", "Delivery status", "Bounced", "Unsubscribed", "Send At", "Last activity",
-    "Open count", "Click count", "Last Open", "Last Click", "IP", "City", "Region", "Country", "Device", "Browser", "OS", "ProcessedAt", "ClickedURL"];
+const REPORT_FIELDS = ["Campaign", "Email", "Delivery status", "Bounced", "Unsubscribed", "Sent at", "Last activity",
+    "Open count", "Click count", "Last opened", "Last clicked", "IP", "City", "Region", "Country", "Device", "Browser", "OS", "Processed at", "Clicked URL"];
 
 function campaignReportRecords(campaign, rows) {
   const value = input => input === undefined || input === null || (typeof input === "string" && (!input.trim() || /^(?:n\/?a|unknown|\?)$/i.test(input.trim()))) ? "NA" : input;
@@ -314,11 +314,11 @@ function campaignReportRecords(campaign, rows) {
       "Delivery status": labels[delivery] || delivery,
       Bounced: bounce === "NA" ? "NA" : String(bounce).charAt(0).toUpperCase() + String(bounce).slice(1),
       Unsubscribed: row.unsubscribe === true ? "Yes" : row.unsubscribe === false ? "No" : "NA",
-      "Send At": date(row.sendAt), "Last activity": date(latest),
+      "Sent at": date(row.sendAt), "Last activity": date(latest),
       "Open count": value(row.totalOpen), "Click count": value(row.totalClick),
-      "Last Open": date(row.lastOpen), "Last Click": date(row.lastClick), IP: value(row.ip), City: value(row.city),
+      "Last opened": date(row.lastOpen), "Last clicked": date(row.lastClick), IP: value(row.ip), City: value(row.city),
       Region: value(row.region), Country: value(row.country), Device: value(row.device), Browser: value(row.browser), OS: value(row.os),
-      ProcessedAt: date(row.processedAt), ClickedURL: value(row.clickedUrl),
+      "Processed at": date(row.processedAt), "Clicked URL": value(row.clickedUrl),
     };
     return record;
   });
@@ -340,8 +340,14 @@ async function exportBulkReport(req, res) {
     { $match: { workspaceId: ordered[0].workspaceId, campaignId: { $in: ordered.map(campaign => campaign._id) } } },
     { $group: { _id: "$campaignId", total: { $sum: 1 } } },
   ]);
-  const estimatedRows = 3 + ordered.length * 2 + ordered.length - 1 + ordered.reduce((sum,campaign) => sum + Math.max(1,counts.find(item => String(item._id) === String(campaign._id))?.total || 0),0);
+  const emptyNames = ordered.filter(campaign => !counts.some(item => String(item._id) === String(campaign._id) && item.total > 0)).map(campaign => campaign.name);
+  // Four metadata rows, optional empty-campaign notes, then one common header.
+  const headerRow = 5 + emptyNames.length;
+  const estimatedRows = headerRow + counts.reduce((sum, item) => sum + item.total, 0);
   if (estimatedRows > 1048576) throw new HttpError(400, "The selected reports exceed Excel's single-sheet row limit. Export fewer campaigns.");
+  const exporter = await require("../models/user.model").findOne({ _id: req.auth.userId, workspaceId, active: true }).select("firstName lastName email").lean();
+  if (!exporter) throw new HttpError(401, "Session is no longer valid");
+  const exporterName = [exporter.firstName, exporter.lastName].filter(Boolean).join(" ").trim() || exporter.email;
   const fs = require("fs/promises"), os = require("os"), path = require("path"), ExcelJS = require("exceljs");
   const exportedAt = new Date(), directory = await fs.mkdtemp(path.join(os.tmpdir(), "trueblaster-bulk-export-"));
   const file = path.join(directory, "reports.xlsx");
@@ -352,13 +358,20 @@ async function exportBulkReport(req, res) {
   try {
     workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: file, useStyles: true, useSharedStrings: false, zip: { zlib: { level: 3 } } });
     workbook.stream.on("error", error => { fileError = error; });
-    workbook.creator = "TrueBlaster"; workbook.created = exportedAt;
-    const sheet = workbook.addWorksheet("Campaign reports", { views: [{ state: "frozen", ySplit: 3 }] });
+    workbook.creator = exporterName; workbook.created = exportedAt;
+    const sheet = workbook.addWorksheet("Campaign reports", { views: [{ state: "frozen", ySplit: headerRow }] });
     const widths = [34,36,26,16,16,27,27,16,16,27,27,42,24,24,18,18,24,20,27,60];
     sheet.columns = REPORT_FIELDS.map((key,index) => ({ key, width: widths[index], style: { alignment: { vertical: "top", wrapText: true } } }));
-    const title = sheet.addRow(["TrueBlaster campaign reports"]); title.font = { bold: true, size: 16 }; title.height = 25; title.commit();
-    sheet.addRow(["Exported at (UTC)", exportedAt.toISOString()]).commit(); sheet.addRow([]).commit();
-    let rowCount = 3;
+    const title = sheet.addRow(["TrueBlastr campaign reports"]); title.font = { bold: true, size: 16 }; title.height = 25;
+    sheet.mergeCells(1, 1, 1, REPORT_FIELDS.length); title.commit();
+    sheet.addRow(["Exported by", exporterName]).commit();
+    sheet.addRow(["Account email", exporter.email]).commit();
+    sheet.addRow(["Exported at (UTC)", exportedAt.toISOString()]).commit();
+    // Keep empty selections visible above the table without inserting fake recipient rows.
+    for (const name of emptyNames) { const note = sheet.addRow(["No recipient records", name]); note.height = 60; note.commit(); }
+    const header = sheet.addRow(REPORT_FIELDS); header.font = { bold: true }; header.height = 30;
+    header.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F4EE" } }; header.commit();
+    let rowCount = headerRow;
     const add = values => { if (++rowCount > 1048576) throw new HttpError(400, "The reports exceed Excel's row limit. Export fewer campaigns."); return sheet.addRow(values); };
     for (let index = 0; index < ordered.length; index++) {
       check();
@@ -371,26 +384,19 @@ async function exportBulkReport(req, res) {
       if (!source) throw new HttpError(409, "A selected campaign was deleted during export. Refresh and try again.");
       const records = campaignReportRecords(campaign, await details(source, view));
       check();
-      const heading = add([campaign.name + " | " + (view === "all" ? "All recorded" : "Filtered estimates")]);
-      sheet.mergeCells(heading.number, 1, heading.number, REPORT_FIELDS.length);
-      heading.font = { bold: true, size: 13, color: { argb: "FF22332D" } }; heading.height = 30;
-      heading.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE9F1E2" } }; heading.commit();
-      const header = add(REPORT_FIELDS); header.font = { bold: true }; header.height = 30;
-      header.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F4EE" } }; header.commit();
-      if (!records.length) add(["No recipient records"]).commit();
       for (let number = 0; number < records.length; number++) {
         // Plain string cell values are never interpreted as Excel formulas.
         const values = REPORT_FIELDS.map(field => records[number][field]);
         const row = add(values); row.height = Math.min(120,Math.max(30,...values.map((value,column) => Math.ceil(String(value).length / widths[column]) * 15))); row.commit();
         if (number % 250 === 0) { await new Promise(resolve => setImmediate(resolve)); check(); }
       }
-      if (index < ordered.length - 1) add([]).commit();
     }
     if (await Campaign.countDocuments({ workspaceId, _id: { $in: ordered.map(campaign => campaign._id) } }) !== ordered.length)
       throw new HttpError(409, "A selected campaign was deleted during export. Refresh and try again.");
+    sheet.autoFilter = { from: { row: headerRow, column: 1 }, to: { row: rowCount, column: REPORT_FIELDS.length } };
     check(); sheet.commit(); await workbook.commit(); complete = true; check();
     res.set("Cache-Control", "no-store");
-    const name = "trueblaster_reports_" + exportedAt.toISOString().replace(/[^0-9TZ]/g, "") + ".xlsx";
+    const name = "trueblastr_reports_" + exportedAt.toISOString().replace(/[^0-9TZ]/g, "") + ".xlsx";
     await new Promise((resolve,reject) => res.download(file,name,error => error ? reject(error) : resolve()));
   } catch (error) {
     if (!res.destroyed) throw error;
@@ -494,7 +500,7 @@ async function createCampaign(req) {
           provider: "sendgrid",
           trackingSource: "first_party",
           sendgridProject: process.env.SENDGRID_PROJECT_ID,
-          senderName: process.env.FROM_NAME || "TrueBlaster",
+          senderName: process.env.FROM_NAME || "TrueBlastr",
           replyTo: normalizeEmail(process.env.REPLY_TO_EMAIL || senderEmail),
           compliance,
           unsubscribeGroupId: group ? Number(group) : undefined,

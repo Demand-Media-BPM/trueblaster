@@ -21,11 +21,11 @@ export function contactReportGroups(row) {
       field('Delivery status', contactValue(row.deliveryStatus || row.status) === 'NA' ? 'NA' : statusLabel(row.deliveryStatus || row.status)),
       field('Bounced', contactValue(row.bounceStatus) === 'NA' ? 'NA' : row.bounceStatus.charAt(0).toUpperCase() + row.bounceStatus.slice(1)),
       field('Unsubscribed', row.unsubscribe === true ? 'Yes' : row.unsubscribe === false ? 'No' : 'NA'),
-      field('Send At', contactDate(row.sendAt)),
+      field('Sent at', contactDate(row.sendAt)),
     ] },
     { title: 'Engagement', fields: [
       field('Open count', contactValue(row.totalOpen)), field('Click count', contactValue(row.totalClick)),
-      field('Last Open', contactDate(row.lastOpen)), field('Last Click', contactDate(row.lastClick)),
+      field('Last opened', contactDate(row.lastOpen)), field('Last clicked', contactDate(row.lastClick)),
       field('Last activity', lastContactActivity(row)),
     ] },
     { title: 'Location', fields: [

@@ -40,7 +40,7 @@ function header(context, report, draw) {
     if (draw) { context.fillStyle = color; drawLines(context, lines, MARGIN, y, size + 8); }
     y += lines.length * (size + 8) + spacing;
   };
-  text('TRUEBLASTER  /  ' + (report.kind === 'recipient' ? 'RECIPIENT REPORT' : 'CONTACT REPORT'), 15, green, true, 10);
+  text('TRUEBLASTR  /  ' + (report.kind === 'recipient' ? 'RECIPIENT REPORT' : 'CONTACT REPORT'), 15, green, true, 10);
   text(report.campaignName, 28, ink, true, 8);
   const contextLabel = [reportViewLabel(report.view), report.kind === 'recipient' ? '1 recipient' : `${report.rows.length} recipients`,
     report.kind !== 'recipient' && report.filterLabel, report.search && `Search: ${report.search}`].filter(Boolean).join('  |  ');
@@ -107,7 +107,7 @@ export function renderContactImagePage(report, pageRows, pageIndex = 0, pages = 
   header(context, report, true);
   positioned.forEach(({ card, x, y }) => drawCard(context, card, x, y, cardWidth));
   font(context, 13); context.fillStyle = muted;
-  context.fillText(`TrueBlaster  |  ${reportViewLabel(report.view)}  |  Page ${pageIndex + 1} of ${pages}`, MARGIN, height - 38);
+  context.fillText(`TrueBlastr  |  ${reportViewLabel(report.view)}  |  Page ${pageIndex + 1} of ${pages}`, MARGIN, height - 38);
   return canvas;
 }
 const aborted = signal => { if (signal?.aborted) { const error = new Error('Image export cancelled.'); error.name = 'AbortError'; throw error; } };
@@ -126,7 +126,7 @@ export async function downloadContactImages(report, { signal, onProgress = () =>
   if (!report.rows.length) throw new Error('There are no recipients to export.');
   aborted(signal);
   const pages = Math.ceil(report.rows.length / CONTACTS_PER_IMAGE);
-  const name = 'trueblaster_' + safeName(report.campaignName) + (report.kind === 'recipient' ? '_' + safeName(contactEmail(report.rows[0])) : '_contacts') + '_' + report.capturedAt.replace(/[^0-9TZ]/g, '');
+  const name = 'trueblastr_' + safeName(report.campaignName) + (report.kind === 'recipient' ? '_' + safeName(contactEmail(report.rows[0])) : '_contacts') + '_' + report.capturedAt.replace(/[^0-9TZ]/g, '');
   let zip;
   if (pages > 1) { const module = await import(/* webpackChunkName: "contact-report-zip" */ 'jszip'); const JSZip = module.default || module; zip = new JSZip(); }
   for (let index = 0; index < pages; index++) {

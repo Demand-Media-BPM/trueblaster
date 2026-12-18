@@ -23,7 +23,7 @@ const TemplateDropdown = ({ onSelect, disabled = false, value, onMissing }) => {
     <select className="template-select" aria-label="Email template" disabled={disabled || loading}
       {...(value === undefined ? { defaultValue: "" } : { value: templates.some(template => template._id === value) ? value : "" })}
       onChange={event => onSelect(templates.find(template => template._id === event.target.value))}>
-      <option value="">{loading ? "Loading templates..." : "Select Template"}</option>
+      <option value="">{loading ? "Loading templates..." : "Select template"}</option>
       {templates.map(template => <option key={template._id} value={template._id}>{template.name}</option>)}
     </select>
     {error && <p role="alert">{error}</p>}

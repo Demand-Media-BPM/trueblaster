@@ -79,7 +79,7 @@ export default function TestMailDialog({ open, onClose }) {
   };
   return (
     <Dialog open={open} onClose={sending ? undefined : onClose} fullWidth>
-      <DialogTitle>Send Test Mail</DialogTitle>
+      <DialogTitle>Send test email</DialogTitle>
       <DialogContent>
         {error && <Alert severity="error">{error}</Alert>}
         {!checking && !ready && !error && (
@@ -116,7 +116,7 @@ export default function TestMailDialog({ open, onClose }) {
           Close
         </Button>
         <Button onClick={send} variant="contained" disabled={checking || !ready || sending || !recipients.length}>
-          {sending ? "Sending..." : "Send Test"}
+          {sending ? "Sending..." : "Send test email"}
         </Button>
       </DialogActions>
     </Dialog>

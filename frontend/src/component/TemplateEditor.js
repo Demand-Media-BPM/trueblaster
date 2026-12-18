@@ -193,7 +193,7 @@ export default function TemplateEditor({ template, onClose, onSaved }) {
 
       // Personalisation inserted from this toolbar stays at the text cursor.
       editor.RichTextEditor.add("personalise", {
-        icon: '<select aria-label="Insert personalisation"><option value="">Personalise</option>' + PERSONALISATION_FIELDS.map(field => `<option value="{{${field.key}}}">${field.label}</option>`).join("") + "</select>",
+        icon: '<select aria-label="Insert personalization"><option value="">Personalize</option>' + PERSONALISATION_FIELDS.map(field => `<option value="{{${field.key}}}">${field.label}</option>`).join("") + "</select>",
         event: "change",
         result: (rte, action) => {
           const select = action.btn.querySelector("select");
@@ -354,7 +354,7 @@ export default function TemplateEditor({ template, onClose, onSaved }) {
     await flushText();
     const selected = editorRef.current?.getSelected();
     if (!selected || !["text", "link"].some(type => selected.is(type))) {
-      setError("Select a text block first, or double-click text and use Personalise in its toolbar.");
+      setError("Select a text block first, or double-click text and use Personalize in its toolbar.");
       return;
     }
     selected.append({ type: "textnode", content: `{{${key}}}` });
@@ -383,7 +383,7 @@ export default function TemplateEditor({ template, onClose, onSaved }) {
           <Button size="small" disabled={!ready} startIcon={<ImagePlus size={16} />} onClick={openImage}>Add image</Button>
         </div>
         <div className="te-layout">
-          <aside className="te-panel te-blocks">{ready && <SectionOutline editor={editorRef.current} beforeChange={flushText} changed={refreshChanges} />}<h2>Add content</h2><p>Drag or click a block to add it.</p><div ref={blocksRef} /><div className="te-personalisation"><h3>Make it personal</h3><p>Select a text block to add a contact field at its end. Use the inline toolbar to insert at the cursor.</p><select aria-label="Add contact field" disabled={!ready} value="" onChange={event => insertToken(event.target.value)}><option value="">Insert personalisation</option>{PERSONALISATION_FIELDS.map(field => <option key={field.key} value={field.key}>{field.label}</option>)}</select></div></aside>
+          <aside className="te-panel te-blocks">{ready && <SectionOutline editor={editorRef.current} beforeChange={flushText} changed={refreshChanges} />}<h2>Add content</h2><p>Drag or click a block to add it.</p><div ref={blocksRef} /><div className="te-personalisation"><h3>Make it personal</h3><p>Select a text block to add a contact field at its end. Use the inline toolbar to insert at the cursor.</p><select aria-label="Add contact field" disabled={!ready} value="" onChange={event => insertToken(event.target.value)}><option value="">Insert personalization</option>{PERSONALISATION_FIELDS.map(field => <option key={field.key} value={field.key}>{field.label}</option>)}</select></div></aside>
           <div className="te-canvas-area"><div className="te-canvas-label">{device === "Desktop" ? "600 px email" : "360 px mobile view"} · Double-click text to edit</div><div ref={canvasRef} className="te-canvas" />{!ready && <p className="te-loading">Preparing your email editor…</p>}</div>
           <aside className="te-panel te-settings">{ready && <LayoutControls editor={editorRef.current} beforeChange={flushText} changed={refreshChanges} />}<h2>{selectedName || "Block settings"}</h2><p>{selectedName ? "Adjust this block’s content and appearance." : "Click content in your email, then use its position and style controls."}</p><div ref={traitsRef} /><div ref={stylesRef} /><p className="te-settings-note">For buttons and links, edit the destination in the block settings. A campaign Redirect URL overrides button destinations only. Select an image and choose Add image to replace it.</p></aside>
         </div>
@@ -391,7 +391,7 @@ export default function TemplateEditor({ template, onClose, onSaved }) {
 
       <Dialog open={!!preview} onClose={() => setPreview(null)} fullWidth maxWidth="lg" aria-labelledby="preview-title">
         <DialogTitle id="preview-title">Preview your email</DialogTitle>
-        <DialogContent><div className="te-preview-toolbar"><div className="te-devices" role="group" aria-label="Preview device"><button aria-pressed={device === "Desktop"} onClick={() => changeDevice("Desktop")}><Monitor size={15} />Desktop</button><button aria-pressed={device === "Mobile"} onClick={() => changeDevice("Mobile")}><Smartphone size={15} />Mobile</button></div><FormControlLabel control={<Switch checked={sampleContact} onChange={event => setSampleContact(event.target.checked)} />} label="Use sample contact" /></div><p className="field-hint">{sampleContact ? "Sample contact: Rahul Sharma · Example Ltd. Your saved personalisation stays unchanged." : "Showing the original personalisation fields."} Appearance can vary between email apps.</p><div className="te-preview-stage"><iframe title="Email preview" sandbox="" style={{ width: device === "Mobile" ? 360 : 600 }} srcDoc={preview ? previewDocument(preview.html, preview.css, sampleContact) : ""} /></div></DialogContent>
+        <DialogContent><div className="te-preview-toolbar"><div className="te-devices" role="group" aria-label="Preview device"><button aria-pressed={device === "Desktop"} onClick={() => changeDevice("Desktop")}><Monitor size={15} />Desktop</button><button aria-pressed={device === "Mobile"} onClick={() => changeDevice("Mobile")}><Smartphone size={15} />Mobile</button></div><FormControlLabel control={<Switch checked={sampleContact} onChange={event => setSampleContact(event.target.checked)} />} label="Use sample contact" /></div><p className="field-hint">{sampleContact ? "Sample contact: Rahul Sharma · Example Ltd. Your saved personalization stays unchanged." : "Showing the original personalization fields."} Appearance can vary between email apps.</p><div className="te-preview-stage"><iframe title="Email preview" sandbox="" style={{ width: device === "Mobile" ? 360 : 600 }} srcDoc={preview ? previewDocument(preview.html, preview.css, sampleContact) : ""} /></div></DialogContent>
         <DialogActions><Button onClick={() => setPreview(null)}>Back to editing</Button></DialogActions>
       </Dialog>
 

@@ -10,12 +10,12 @@ test('selects the existing original template after options load without replacin
   await waitFor(()=>expect(screen.getByLabelText('Email template')).toHaveValue('original'));
   expect(onSelect).not.toHaveBeenCalled();
 });
-test('deleted original templates show Select Template and clear the missing reference',async()=>{
+test('deleted original templates show Select template and clear the missing reference',async()=>{
   axios.get.mockResolvedValue({data:[]});const onMissing=jest.fn();
   render(<TemplateDropdown value="deleted" onSelect={()=>{}} onMissing={onMissing}/>);
   await waitFor(()=>expect(onMissing).toHaveBeenCalled());
   expect(screen.getByLabelText('Email template')).toHaveValue('');
-  expect(screen.getByRole('option',{name:'Select Template'})).toBeInTheDocument();
+  expect(screen.getByRole('option',{name:'Select template'})).toBeInTheDocument();
 });
 test('choosing a replacement still supplies its content',async()=>{
   axios.get.mockResolvedValue({data:[template]});const onSelect=jest.fn();

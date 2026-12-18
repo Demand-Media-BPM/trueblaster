@@ -50,17 +50,17 @@ beforeEach(() => {
 });
 async function fillCampaign() {
   render(<Campaigns />);
-  fireEvent.click(screen.getByRole("button", { name: "Create Campaign" }));
-  fireEvent.change(screen.getByLabelText("Campaign Name"), { target: { value: "Welcome" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create campaign" }));
+  fireEvent.change(screen.getByLabelText("Campaign name"), { target: { value: "Welcome" } });
   fireEvent.change(screen.getByLabelText("Subject"), { target: { value: "Hello" } });
   fireEvent.mouseDown(screen.getByRole("combobox"));
   fireEvent.click(await screen.findByRole("option", { name: "Customers" }));
   fireEvent.click(screen.getByText("Choose template"));
 }
-test("Send Now submits null schedule time and reports backend queue acceptance", async () => {
+test("Send now submits null schedule time and reports backend queue acceptance", async () => {
   await fillCampaign();
-  await waitFor(() => expect(screen.getByRole("button", { name: "Send Now" })).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "Send Now" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send now" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Send now" }));
   await waitFor(() => expect(axios.post).toHaveBeenCalled());
   expect(axios.post.mock.calls[0][1]).toMatchObject({
     emailId: "Welcome",
@@ -90,7 +90,7 @@ test("campaign reports show real delivery metrics, SMTP reasons, and the privacy
     url.endsWith("/campaign-details") ? [{ recipient: "demo@example.com", deliveryStatus: "deferred", deliveryReason: "Try again later", smtpStatus: "421", bounceStatus: "NA", organization: "Fixture ISP", asn: "AS123", userAgent: "Fixture agent" }] :
     url.endsWith("/send-campaign-progress") ? { sent: 3, processed: 4, total: 4, status: "completed" } : [] }));
   render(<Campaigns />);
-  fireEvent.click(await screen.findByRole("button", { name: "View Details" }));
+  fireEvent.click(await screen.findByRole("button", { name: "View details" }));
   expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("heading", { name: "Campaign performance" })).toBeInTheDocument();
   expect(screen.getByText("replies@example.com")).toBeInTheDocument();
@@ -114,7 +114,7 @@ test("campaign reports show real delivery metrics, SMTP reasons, and the privacy
   expect(screen.getByRole("columnheader", { name: "Last activity" })).toBeInTheDocument();
   expect(screen.getByText("Deferred")).toHaveAttribute("title", "Try again later · 421");
   expect(screen.getByText("Deferred")).toBeInTheDocument();
-  expect(screen.getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(["Email","Delivery status","Bounced","Unsubscribed","Send At","Last activity","Open count","Click count","Last Open","Last Click","IP","City","Region","Country","Device","Browser","OS"]);
+  expect(screen.getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(["Email","Delivery status","Bounced","Unsubscribed","Sent at","Last activity","Open count","Click count","Last opened","Last clicked","IP","City","Region","Country","Device","Browser","OS"]);
   expect(screen.queryByText('Fixture ISP')).not.toBeInTheDocument();
   expect(screen.queryByText('AS123')).not.toBeInTheDocument();
   expect(screen.queryByText('Fixture agent')).not.toBeInTheDocument();
@@ -127,7 +127,7 @@ test('live snapshots update the existing report without visible connection contr
   const summary={emailId:name,trackingSource:'first_party',reportView:'all',totalSent:2,uniqueOpens:0,totalOpens:0};
   mockCampaignRequests(url=>Promise.resolve({data:url.endsWith('/me')?{workspace:{mailConfigured:true}}:url.endsWith('/campaign-ids')?[name]:url.endsWith('/campaign-analytics')?summary:[]}));
   const rendered=render(<Campaigns/>);
-  fireEvent.click(await screen.findByRole('button',{name:'View Details'}));
+  fireEvent.click(await screen.findByRole('button',{name:'View details'}));
   await waitFor(()=>expect(subscribeCampaignAnalytics).toHaveBeenCalled());
   const handlers=subscribeCampaignAnalytics.mock.calls[0][1];
   await act(async()=>{handlers.onSnapshot({summary:{...summary,uniqueOpens:1,totalOpens:3},details:[]});});
@@ -152,10 +152,10 @@ test('duplicate opens a prefilled draft and only sends when explicitly submitted
   fireEvent.click(await screen.findByRole('button',{name:'Actions for Original'}));
   fireEvent.click(screen.getByRole('menuitem',{name:'Duplicate'}));
   await screen.findByRole('dialog',{name:'Duplicate campaign'});
-  expect(screen.getByLabelText('Campaign Name')).toHaveValue('Original_copy');expect(screen.getByLabelText('Subject')).toHaveValue('Copied subject');
+  expect(screen.getByLabelText('Campaign name')).toHaveValue('Original_copy');expect(screen.getByLabelText('Subject')).toHaveValue('Copied subject');
   expect(screen.getByLabelText('Redirect URL')).toHaveValue('https://example.com/offer');expect(axios.post).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button',{name:'Schedule'}));await waitFor(()=>expect(screen.getAllByText('Choose a future date and time to schedule this campaign.').length).toBeGreaterThan(0));expect(axios.post).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button',{name:'Send Now'}));await waitFor(()=>expect(axios.post).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole('button',{name:'Send now'}));await waitFor(()=>expect(axios.post).toHaveBeenCalledTimes(1));
   expect(axios.post.mock.calls[0][1]).toMatchObject({emailId:'Original_copy',subject:'Copied subject',body:'<p>Original body</p>',style:'p{color:purple}',listName:'Customers',scheduleTime:null});
 });
 test('campaign deletion requires confirmation and removes the row only after success',async()=>{
@@ -255,7 +255,7 @@ test('analytics pauses the underlying list, keeps live updates, and reconnects o
   jest.useFakeTimers(); const stop = jest.fn(); subscribeCampaignAnalytics.mockImplementation(() => stop);
   try {
     performanceFixture(); render(<Campaigns />); await settlePolling();
-    fireEvent.click(screen.getByRole('button', { name: 'View Details' })); await settlePolling();
+    fireEvent.click(screen.getByRole('button', { name: 'View details' })); await settlePolling();
     expect(subscribeCampaignAnalytics).toHaveBeenCalledTimes(1);
     const lists = requestCount('/campaigns'); await advancePolling(10000);
     expect(requestCount('/campaigns')).toBe(lists);
